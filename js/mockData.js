@@ -16,83 +16,121 @@ class RatesEngine {
     this._timer = null;
     this._hydrateCacheSync();
     this._bindNativeBridge();
-    this.syncRealRates(true);
+    this._bindNetworkEvents();
+    this.syncRealRates(false);
     this._startPolling();
   }
 
   _bindNativeBridge() {
     if (typeof window !== 'undefined') {
       window.__onDolarfyNativeSync = () => {
+        const current = this.getCurrentCountry();
+        const hydrated = apiService.hydrateFromNativeSync(current);
+        if (hydrated) {
+          current.rates = hydrated;
+          this._notify(null, 'rates_refreshed');
+        }
         this.syncRealRates(false);
       };
     }
   }
 
+  _bindNetworkEvents() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        const current = this.getCurrentCountry();
+        if (current.rates?._meta) {
+          current.rates._meta.networkStatus = 'connecting';
+        }
+        this._notify(null, 'network_status');
+        this.syncRealRates(true);
+      });
+      window.addEventListener('offline', () => {
+        const current = this.getCurrentCountry();
+        if (current.rates?._meta) {
+          current.rates._meta.networkStatus = 'offline';
+        }
+        this._notify(null, 'network_status');
+      });
+    }
+  }
+
   _hydrateCacheSync() {
     const current = this.getCurrentCountry();
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     try {
-      if (typeof localStorage === 'undefined') return;
+      if (typeof localStorage !== 'undefined') {
+        const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
 
-      const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
-
-      // Limpiar entradas de versiones anteriores del caché
-      const toRemove = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith('dolarfy_rates_cache_') && key !== cacheKey) {
-          toRemove.push(key);
-        }
-      }
-      toRemove.forEach(k => { try { localStorage.removeItem(k); } catch {} });
-
-      const raw = localStorage.getItem(cacheKey);
-      if (!raw) return;
-
-      const parsed = JSON.parse(raw);
-      const data = parsed.data || parsed;
-      const hasValidRates = data && typeof data === 'object' &&
-        Object.values(data).some(r => r && typeof r === 'object' &&
-          typeof r.value === 'number' && !isNaN(r.value));
-
-      if (!hasValidRates) return;
-
-      // Descartar caché de más de 7 días
-      const cachedAt = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
-      if (cachedAt > 0 && Date.now() - cachedAt > 7 * 24 * 60 * 60 * 1000) {
-        localStorage.removeItem(cacheKey);
-        return;
-      }
-
-      // Fecha de hoy en VET (UTC-4)
-      const now = new Date();
-      const vetOffsetMs = -4 * 60 * 60 * 1000;
-      const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-      const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
-
-      // Preservar datos válidos de nextDay y sanitizar cotizaciones USDT desactualizadas
-      Object.keys(data).forEach(k => {
-        const item = data[k];
-        if (item && typeof item === 'object') {
-          if (item.nextDay && (!item.nextDay.value || item.nextDay.value <= 0)) {
-            item.nextDay = null;
-          }
-          // Descartar nextDay fabricados por versiones antiguas (publicación falsa con la tasa de hoy)
-          if (item.nextDay && /^Oficial BCV \((Lunes|Martes|Mi[ée]rcoles|Jueves|Viernes)\)$/i.test(String(item.nextDay.date || ''))) {
-            item.nextDay = null;
-          }
-          // Descartar pronósticos cuya Fecha Valor ya pasó o corresponde al día actual
-          if (item.nextDay && item.nextDay._iso && String(item.nextDay._iso) <= todayIso) {
-            item.nextDay = null;
+        // Limpiar entradas de versiones anteriores del caché
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('dolarfy_rates_cache_') && key !== cacheKey) {
+            toRemove.push(key);
           }
         }
-      });
+        toRemove.forEach(k => { try { localStorage.removeItem(k); } catch {} });
 
-      current.rates = { ...this.countries[0].rates, ...data };
+        const raw = localStorage.getItem(cacheKey);
+        let cachedTs = 0;
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const data = parsed.data || parsed;
+          const hasValidRates = data && typeof data === 'object' &&
+            Object.values(data).some(r => r && typeof r === 'object' &&
+              typeof r.value === 'number' && !isNaN(r.value) && r.value > 0);
+
+          if (hasValidRates) {
+            cachedTs = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
+
+            // Fecha de hoy en VET (UTC-4)
+            const now = new Date();
+            const vetOffsetMs = -4 * 60 * 60 * 1000;
+            const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
+            const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+
+            Object.keys(data).forEach(k => {
+              const item = data[k];
+              if (item && typeof item === 'object') {
+                if (item.nextDay && (!item.nextDay.value || item.nextDay.value <= 0)) {
+                  item.nextDay = null;
+                }
+                if (item.nextDay && /^Oficial BCV \((Lunes|Martes|Mi[ée]rcoles|Jueves|Viernes)\)$/i.test(String(item.nextDay.date || ''))) {
+                  item.nextDay = null;
+                }
+                if (item.nextDay && item.nextDay._iso && String(item.nextDay._iso) <= todayIso) {
+                  item.nextDay = null;
+                }
+              }
+            });
+
+            current.rates = { ...this.countries[0].rates, ...data };
+            apiService._lastRates = JSON.parse(JSON.stringify(current.rates));
+            if (cachedTs > 0) apiService._lastFetchedAt = cachedTs;
+          }
+        }
+
+        // Si el puente nativo Android tiene datos más recientes (ej. por push FCM), hidratarlos en 0 ms
+        const nativePayload = apiService._readNativePayloadOnly();
+        const nativeTs = typeof nativePayload?.timestamp === 'number' ? nativePayload.timestamp : 0;
+        if (nativePayload && (nativeTs > cachedTs || !apiService.hasValidRateValue(current.rates))) {
+          const hydrated = apiService.hydrateFromNativeSync(current);
+          if (hydrated) {
+            current.rates = hydrated;
+          }
+        }
+      }
     } catch (e) {
       console.warn('Error al cargar caché inicial:', e);
     } finally {
       if (!current.rates._meta) {
-        current.rates._meta = { source: 'placeholder', placeholder: true, fetchedAt: 0 };
+        const hasValid = apiService.hasValidRateValue(current.rates);
+        current.rates._meta = {
+          source: hasValid ? 'cache' : 'empty',
+          networkStatus: isOffline ? 'offline' : 'connecting',
+          fetchedAt: apiService._lastFetchedAt || 0
+        };
       }
     }
   }
@@ -100,6 +138,7 @@ class RatesEngine {
   hasRatesChanged(oldRates, newRates) {
     if (!oldRates || !newRates) return true;
     if ((oldRates._meta?.source || '') !== (newRates._meta?.source || '')) return true;
+    if ((oldRates._meta?.networkStatus || '') !== (newRates._meta?.networkStatus || '')) return true;
     const keys = ['bcv', 'paralelo', 'euro'];
     for (const k of keys) {
       const o = oldRates[k];
@@ -120,12 +159,20 @@ class RatesEngine {
     const current = this.getCurrentCountry();
     try {
       const oldRates = JSON.parse(JSON.stringify(current.rates));
-      const rates = await apiService.fetchRatesForCountry(current, force);
+      const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
+      // Si ya tenemos caché inicial en memoria, ir directo a fetchFreshRates en silencio (respetando TTL de cada fuente)
+      // para garantizar actualización de estado En línea/Desconectado sin bloquear el render.
+      const rates = (force || apiService.hasValidRateValue(current.rates))
+        ? await apiService.fetchFreshRates(current, cacheKey, force)
+        : await apiService.fetchRatesForCountry(current, false);
       if (rates) {
+        const netChanged = (oldRates._meta?.networkStatus || '') !== (rates._meta?.networkStatus || '');
         const changed = this.hasRatesChanged(oldRates, rates);
         current.rates = rates;
         if (changed || force) {
           this._notify(null, 'rates_refreshed');
+        } else if (netChanged) {
+          this._notify(null, 'network_status');
         }
       }
     } catch (e) {

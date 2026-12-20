@@ -194,9 +194,72 @@ public class BcvNativeHelper {
         return false;
     }
 
+    public static synchronized void applyFcmRatesToCache(Context context, double usd, double eur, String isoDate, String shortDate) {
+        if (context == null || usd <= 0 || isoDate == null || isoDate.isEmpty()) return;
+        try {
+            String normalizedIso = isoDate.length() >= 10 ? isoDate.substring(0, 10) : isoDate;
+            String existingRaw = getCachedPayload(context);
+            JSONObject root = (existingRaw != null && !existingRaw.isEmpty()) ? new JSONObject(existingRaw) : new JSONObject();
+
+            JSONObject existingBcv = root.optJSONObject("bcv");
+            if (existingBcv != null && "ok".equals(existingBcv.optString("status"))) {
+                String existingIso = existingBcv.optString("isoDate", "");
+                if (!existingIso.isEmpty() && normalizedIso.compareTo(existingIso) < 0) {
+                    return;
+                }
+            }
+
+            String resolvedShort = (shortDate != null && !shortDate.isEmpty()) ? shortDate : isoToShortDate(normalizedIso);
+            JSONObject bcv = new JSONObject();
+            bcv.put("status", "ok");
+            bcv.put("usd", Math.round(usd * 100.0) / 100.0);
+            if (eur > 0) {
+                bcv.put("eur", Math.round(eur * 100.0) / 100.0);
+            } else if (existingBcv != null && existingBcv.optDouble("eur", 0) > 0 && normalizedIso.equals(existingBcv.optString("isoDate", ""))) {
+                bcv.put("eur", existingBcv.optDouble("eur", 0));
+            }
+            bcv.put("isoDate", normalizedIso);
+            bcv.put("shortDate", resolvedShort);
+            bcv.put("fecha", resolvedShort);
+            bcv.put("fromFcm", true);
+
+            root.put("bcv", bcv);
+            root.put("timestamp", System.currentTimeMillis());
+
+            String jsonStr = root.toString();
+            memoryPayload = jsonStr;
+            SharedPreferences prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            prefs.edit().putString(KEY_LAST_PAYLOAD, jsonStr).commit();
+        } catch (Exception ignored) {}
+    }
+
+    public static void applyFcmRatesFromBundle(Context context, Bundle extras) {
+        if (context == null || extras == null) return;
+        try {
+            String isoDate = extras.getString("isoDate", "");
+            String usdStr = extras.getString("usd", "");
+            String eurStr = extras.getString("eur", "0");
+            String shortDate = extras.getString("shortDate", "");
+            if (isoDate == null || isoDate.isEmpty() || usdStr == null || usdStr.isEmpty()) return;
+
+            double usd = Double.parseDouble(usdStr.replace(",", "."));
+            double eur = 0;
+            try {
+                if (eurStr != null && !eurStr.isEmpty()) {
+                    eur = Double.parseDouble(eurStr.replace(",", "."));
+                }
+            } catch (Exception ignored) {}
+
+            if (usd > 0) {
+                applyFcmRatesToCache(context, usd, eur, isoDate, shortDate);
+            }
+        } catch (Exception ignored) {}
+    }
+
     public static void markNotifiedFromFcmBundle(Context context, Bundle extras) {
         if (context == null || extras == null) return;
         try {
+            applyFcmRatesFromBundle(context, extras);
             String isoDate = extras.getString("isoDate", "");
             String usdStr = extras.getString("usd", "");
             String eurStr = extras.getString("eur", "0.00");
@@ -240,9 +303,17 @@ public class BcvNativeHelper {
                 if (mUsd.find() && mFecha.find()) {
                     String usdStr = mUsd.group(1);
                     String eurStr = mEur.find() ? mEur.group(1) : "0.00";
+                    String shortDate = mFecha.group(1) + "/" + mFecha.group(2) + "/" + mFecha.group(3);
                     String isoDate = mFecha.group(3) + "-" + mFecha.group(2) + "-" + mFecha.group(1);
                     String dedupKey = "VE_" + isoDate + "_" + usdStr + "_" + eurStr;
                     markKeyNotified(context, isoDate, dedupKey);
+                    try {
+                        double usdVal = Double.parseDouble(usdStr);
+                        double eurVal = Double.parseDouble(eurStr);
+                        if (usdVal > 0) {
+                            applyFcmRatesToCache(context, usdVal, eurVal, isoDate, shortDate);
+                        }
+                    } catch (Exception ignored) {}
                 }
             }
         } catch (Exception ignored) {}

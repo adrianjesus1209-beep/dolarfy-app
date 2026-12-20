@@ -75,15 +75,15 @@ export class CalculatorView {
   }
 
   getEffectiveRate(rateObj) {
-    if (!rateObj) return 1;
+    if (!rateObj) return null;
     // Usar tasa del día siguiente si está publicada; si no, usar la tasa de hoy como referencia
     if (this.selectedDay === 'prediccion') {
-      if (rateObj.nextDay && rateObj.nextDay.published && rateObj.nextDay.value) {
+      if (rateObj.nextDay && rateObj.nextDay.published && typeof rateObj.nextDay.value === 'number' && rateObj.nextDay.value > 0) {
         return rateObj.nextDay.value;
       }
-      return rateObj.value || 1;
+      return (typeof rateObj.value === 'number' && rateObj.value > 0) ? rateObj.value : null;
     }
-    return rateObj.value || 1;
+    return (typeof rateObj.value === 'number' && rateObj.value > 0) ? rateObj.value : null;
   }
 
   getCurrencySymbol(code) {
@@ -183,7 +183,7 @@ export class CalculatorView {
 
           <!-- Selector Hoy / Predicción -->
           <div class="flex items-center justify-between">
-            <span class="text-[10px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1.5">Calcular con tasa de: ${this.getSourceLabel(rates)}</span>
+            <span class="text-[10px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1.5">Calcular con tasa de:</span>
             <div class="bg-[#131924] border border-white/10 p-0.5 rounded-xl flex items-center space-x-0.5 shadow-inner" id="calc-day-toggle">
               <button type="button" data-calcday="hoy" class="calc-day-btn px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${this.selectedDay === 'hoy' ? 'bg-cyan-500/20 text-emerald-400 border border-cyan-500/40 shadow-sm' : 'text-gray-400 hover:text-white'}">
                 Hoy
@@ -211,7 +211,7 @@ export class CalculatorView {
                 ? `<i data-lucide="calendar-check" class="w-3 h-3 text-amber-400"></i><span class="text-amber-300">${nextDayLabel}:</span>`
                 : `<i data-lucide="sun" class="w-3 h-3 text-emerald-400"></i>`
               }
-              ${activeRate.toFixed(activeRate < 10 ? 4 : 2)}
+              ${typeof activeRate === 'number' && activeRate > 0 ? activeRate.toFixed(activeRate < 10 ? 4 : 2) : '--:--'}
             </span>
             <div class="flex items-center space-x-3 text-cyan-400">
               <button id="swap-currency-btn" type="button" title="Intercambiar divisas" class="hover:text-white transition-all cursor-pointer"><i data-lucide="arrow-up-down" class="w-4 h-4"></i></button>
@@ -500,11 +500,12 @@ export class CalculatorView {
     const equalityEl = document.getElementById('calc-equality-display');
     if (!equalityEl) return;
     const resultText = equalityEl.textContent.trim();
-    if (resultText.includes('Indefinido') || this.expression === '0') return;
+    if (resultText.includes('Indefinido') || resultText.includes('--:--') || this.expression === '0') return;
 
     const rates = this.currentCountry.rates;
     const activeRateObj = rates[this.selectedRateId] || Object.values(rates)[0];
     const effectiveRate = this.getEffectiveRate(activeRateObj);
+    if (!effectiveRate || effectiveRate <= 0) return;
     const isPred = this.selectedDay === 'prediccion' && this.hasNextDayRate(rates);
     const rateLabel = activeRateObj
       ? (isPred ? `${activeRateObj.name} (${this.getNextDayLabel(rates)})` : activeRateObj.name)
@@ -648,6 +649,17 @@ export class CalculatorView {
       numericAmount = parseFloat(this.expression.replace(/,/g, '.')) || 0;
     }
 
+    const equalityEl = document.getElementById('calc-equality-display');
+    if (!activeRate || activeRate <= 0) {
+      if (equalityEl) {
+        const fromSym = this.getCurrencySymbol(this.fromCurrency);
+        const toSym = this.getCurrencySymbol(this.toCurrency);
+        const fromFormatted = numericAmount.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        equalityEl.textContent = `${fromSym} ${fromFormatted} = --:-- ${toSym}`;
+      }
+      return;
+    }
+
     let finalResult = 0;
     if (this.fromCurrency === baseCode && this.toCurrency === targetCode) {
       finalResult = numericAmount * activeRate;
@@ -663,7 +675,6 @@ export class CalculatorView {
       }
     }
 
-    const equalityEl = document.getElementById('calc-equality-display');
     if (equalityEl) {
       const fromSym = this.getCurrencySymbol(this.fromCurrency);
       const toSym = this.getCurrencySymbol(this.toCurrency);
@@ -711,9 +722,10 @@ export class CalculatorView {
 
     const pillEl = document.getElementById('rate-badge-pill');
     if (pillEl) {
+      const rateText = (typeof newRate === 'number' && newRate > 0) ? newRate.toFixed(newRate < 10 ? 4 : 2) : '--:--';
       pillEl.innerHTML = `${this.selectedDay === 'prediccion' && hasNextDay
         ? `<i data-lucide="calendar-check" class="w-3 h-3 text-amber-400"></i><span class="text-amber-300">${nextDayLabel}:</span>`
-        : `<i data-lucide="sun" class="w-3 h-3 text-emerald-400"></i>`} ${newRate.toFixed(newRate < 10 ? 4 : 2)}`;
+        : `<i data-lucide="sun" class="w-3 h-3 text-emerald-400"></i>`} ${rateText}`;
       if (window.lucide) window.lucide.createIcons();
     }
     this.calculate();

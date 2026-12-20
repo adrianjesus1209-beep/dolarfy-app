@@ -25,6 +25,7 @@ class App {
     this.bindCountryButton();
     this.bindRefreshButton();
     this.updateHeaderBellUI();
+    this.updateConnectionBadge(mockEngine.getRates());
     this.navigateTo(this.activeTab);
 
     // Programar recordatorio diario de la tasa BCV (17:00 VET) si las alertas están activas
@@ -32,6 +33,9 @@ class App {
 
     // Suscribir a cambios globales en mockEngine
     mockEngine.subscribe((rates, updatedRateId, action) => {
+      if (action === 'rates_refreshed' || action === 'network_status') {
+        this.updateConnectionBadge(rates);
+      }
       if (action === 'rates_refreshed') {
         notificationService.checkDailyUpdate(mockEngine.getCurrentCountry(), rates);
       }
@@ -52,6 +56,7 @@ class App {
     // Manejador global para cerrar modales abiertos con tecla Escape o botón Atrás de Android
     window.__dolarfyCloseTopModal = () => {
       const containers = [
+        '#licenses-modal-container',
         '#country-modal-container',
         '#notification-modal-container',
         '#about-modal-container',
@@ -108,8 +113,15 @@ class App {
         if (icon) icon.classList.add('animate-spin');
         try {
           await mockEngine.syncRealRates(true);
-          showToast('Tasas actualizadas en tiempo real', 'Sincronizado', 'check-circle');
+          const rates = mockEngine.getRates();
+          this.updateConnectionBadge(rates);
+          if (rates?._meta?.networkStatus === 'offline') {
+            showToast('Sin conexión. Mostrando últimos datos guardados', 'Desconectado', 'wifi-off');
+          } else {
+            showToast('Tasas actualizadas en tiempo real', 'Sincronizado', 'check-circle');
+          }
         } catch (err) {
+          this.updateConnectionBadge(mockEngine.getRates());
           showToast('No se pudo conectar a los servidores en vivo', 'Error de Conexión', 'alert-circle');
         } finally {
           setTimeout(() => {
@@ -125,6 +137,33 @@ class App {
     const dotEl = document.getElementById('header-bell-dot');
     if (dotEl) {
       dotEl.style.display = isEnabled ? 'block' : 'none';
+    }
+  }
+
+  updateConnectionBadge(rates) {
+    const pill = document.getElementById('header-conn-status');
+    const dot = document.getElementById('header-conn-dot');
+    const text = document.getElementById('header-conn-text');
+    if (!pill || !dot || !text) return;
+
+    const isOfflineBrowser = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const netStatus = isOfflineBrowser ? 'offline' : (rates?._meta?.networkStatus || 'connecting');
+
+    if (netStatus === 'online') {
+      pill.className = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25';
+      dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse';
+      text.className = 'text-[9px] font-bold text-emerald-400 leading-none';
+      text.textContent = 'En línea';
+    } else if (netStatus === 'offline') {
+      pill.className = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-500/10 border border-red-500/25';
+      dot.className = 'w-1.5 h-1.5 rounded-full bg-red-400';
+      text.className = 'text-[9px] font-bold text-red-400 leading-none';
+      text.textContent = 'Desconectado';
+    } else {
+      pill.className = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/25';
+      dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse';
+      text.className = 'text-[9px] font-bold text-amber-400 leading-none';
+      text.textContent = 'Conectando';
     }
   }
 

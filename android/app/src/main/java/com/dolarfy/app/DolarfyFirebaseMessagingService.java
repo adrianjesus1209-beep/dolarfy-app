@@ -55,6 +55,17 @@ public class DolarfyFirebaseMessagingService extends FirebaseMessagingService {
                 String dataKey = data.get("dedupKey");
                 boolean isForce = "true".equalsIgnoreCase(data.get("force")) || "true".equalsIgnoreCase(data.get("test"));
 
+                if (usdStr != null && !usdStr.isEmpty() && isoDate != null && !isoDate.isEmpty()) {
+                    try {
+                        double usdVal = Double.parseDouble(usdStr.replace(",", "."));
+                        double eurVal = (eurStr != null && !eurStr.isEmpty()) ? Double.parseDouble(eurStr.replace(",", ".")) : 0;
+                        if (usdVal > 0) {
+                            BcvNativeHelper.applyFcmRatesToCache(context, usdVal, eurVal, isoDate, shortDate);
+                            MainActivity.notifyWebViewFromFcm();
+                        }
+                    } catch (Exception ignored) {}
+                }
+
                 if (body == null && usdStr != null) {
                     body = "USD = Bs. " + usdStr + " | EUR = Bs. " + (eurStr != null ? eurStr : "0.00") + " Fecha: " + (shortDate != null ? shortDate : "");
                 }

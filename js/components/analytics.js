@@ -133,13 +133,14 @@ export class AnalyticsView {
     // Brecha cambiaria real del mercado venezolano: Dólar Paralelo vs BCV Oficial
     const bcvRate = rates.bcv;
     const paraleloRate = rates.paralelo;
-    let gapPercent = 0;
-    let gapDiffBs = 0;
-    if (
+    const hasGapData = Boolean(
       bcvRate && paraleloRate &&
       typeof bcvRate.value === 'number' && typeof paraleloRate.value === 'number' &&
       bcvRate.value > 0 && paraleloRate.value > 0
-    ) {
+    );
+    let gapPercent = 0;
+    let gapDiffBs = 0;
+    if (hasGapData) {
       gapPercent = ((paraleloRate.value / bcvRate.value) - 1) * 100;
       gapDiffBs = paraleloRate.value - bcvRate.value;
     }
@@ -154,7 +155,6 @@ export class AnalyticsView {
           <div>
             <h2 class="text-lg font-extrabold text-white leading-tight flex items-center gap-2">
               <span>Tendencias de Mercado</span>
-              <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse inline-block"></span>
             </h2>
             <p class="text-xs text-gray-400 mt-0.5">Histórico y variaciones oficiales · ${currentCountry.name}</p>
           </div>
@@ -170,8 +170,8 @@ export class AnalyticsView {
           <!-- Brecha BCV vs Paralelo -->
           <div class="glass-card rounded-2xl p-3 text-center border border-white/10 hover:border-cyan-500/30 transition-all">
             <span class="text-[9px] font-bold text-gray-400 uppercase tracking-wider block">Brecha Oficial/P2P</span>
-            <p id="gap-value" class="text-lg font-black text-cyan-400 mt-0.5">${formatPercentage(gapPercent)}</p>
-            <span id="gap-diff-bs" class="text-[9px] text-gray-400 font-semibold block truncate">${gapDiffBs !== 0 ? `${gapDiffBs > 0 ? '+' : ''}${formatCurrency(gapDiffBs, currentCountry.currency.code, 2)}` : 'Diferencia BCV vs USDT'}</span>
+            <p id="gap-value" class="text-lg font-black text-cyan-400 mt-0.5">${hasGapData ? formatPercentage(gapPercent) : '--:--'}</p>
+            <span id="gap-diff-bs" class="text-[9px] text-gray-400 font-semibold block truncate">${hasGapData ? `${gapDiffBs > 0 ? '+' : ''}${formatCurrency(gapDiffBs, currentCountry.currency.code, 2)}` : 'Esperando datos'}</span>
           </div>
 
           <!-- Mínimo del Período -->
@@ -469,6 +469,7 @@ export class AnalyticsView {
     const bcvRate = rates.bcv;
     const paraleloRate = rates.paralelo;
     const gapEl = document.getElementById('gap-value');
+    const diffEl = document.getElementById('gap-diff-bs');
     if (
       gapEl && bcvRate && paraleloRate &&
       typeof bcvRate.value === 'number' && typeof paraleloRate.value === 'number' &&
@@ -477,13 +478,15 @@ export class AnalyticsView {
       const gap = ((paraleloRate.value / bcvRate.value) - 1) * 100;
       const text = formatPercentage(gap);
       if (gapEl.textContent !== text) gapEl.textContent = text;
-      const diffEl = document.getElementById('gap-diff-bs');
       if (diffEl) {
         const diffBs = paraleloRate.value - bcvRate.value;
         const currentCountry = mockEngine.getCurrentCountry();
         const diffText = `${diffBs > 0 ? '+' : ''}${formatCurrency(diffBs, currentCountry.currency.code, 2)}`;
         if (diffEl.textContent !== diffText) diffEl.textContent = diffText;
       }
+    } else if (gapEl) {
+      if (gapEl.textContent !== '--:--') gapEl.textContent = '--:--';
+      if (diffEl && diffEl.textContent !== 'Esperando datos') diffEl.textContent = 'Esperando datos';
     }
   }
 

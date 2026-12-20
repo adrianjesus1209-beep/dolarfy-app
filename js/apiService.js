@@ -98,11 +98,11 @@ const BACKOFF_MAX_MS = 60 * 1000;
 class ApiService {
   constructor() {
     this.CACHE_TTL_MS = 30 * 1000;                      // 30s
-    this.STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;    // 7 días máximo
     this.isSyncing = false;
     this._inflightPromise = null;
     this._lastRates = null;
     this._lastFetchedAt = 0;
+    this._lastNetworkStatus = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : 'connecting';
     this._sourceState = {};
     this._hasPhpProxy = null;                           // null: no probado, true/false: verificado
   }
@@ -178,6 +178,69 @@ class ApiService {
   }
 
   /**
+   * Lee el último payload nativo cacheado en Android sin forzar petición de red
+   */
+  _readNativePayloadOnly() {
+    try {
+      if (typeof window !== 'undefined' && window.DolarfyNative && typeof window.DolarfyNative.getCachedLivePayload === 'function') {
+        const raw = window.DolarfyNative.getCachedLivePayload();
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && (parsed.bcv || parsed.binance)) {
+            return parsed;
+          }
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  /**
+   * Hidrata sincrónicamente tasas guardadas por FCM o sync nativo antes del primer render (0 ms)
+   */
+  hydrateFromNativeSync(country) {
+    const nativeData = this._readNativePayloadOnly();
+    if (!nativeData) return null;
+
+    const baseRates = country?.rates ? JSON.parse(JSON.stringify(country.rates)) : null;
+    if (!baseRates) return null;
+
+    const todayIso = this.getTodayIsoVet();
+    let applied = false;
+
+    if (nativeData.bcv && nativeData.bcv.status === 'ok' && nativeData.bcv.usd > 0) {
+      this.processBcvRates(baseRates, nativeData.bcv, todayIso);
+      applied = true;
+    }
+
+    if (nativeData.binance && nativeData.binance.status === 'ok' && Array.isArray(nativeData.binance.prices) && nativeData.binance.prices.length > 0) {
+      const topPrices = nativeData.binance.prices.slice(0, Math.min(3, nativeData.binance.prices.length));
+      baseRates.paralelo.value = parseFloat((topPrices.reduce((a, b) => a + b, 0) / topPrices.length).toFixed(2));
+      applied = true;
+    }
+
+    if (!applied) return null;
+
+    const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${country.id}`;
+    const ts = typeof nativeData.timestamp === 'number' ? nativeData.timestamp : Date.now();
+    const stored = JSON.parse(JSON.stringify(baseRates));
+    delete stored._meta;
+    this.setCache(cacheKey, stored);
+
+    this._lastRates = JSON.parse(JSON.stringify(stored));
+    this._lastFetchedAt = ts;
+
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const netStatus = isOffline ? 'offline' : (this._lastNetworkStatus || 'connecting');
+    return this._decorate(baseRates, nativeData.bcv?.fromFcm ? 'cache' : 'cache', {
+      cachedAt: ts,
+      fetchedAt: ts,
+      fromFcm: Boolean(nativeData.bcv?.fromFcm),
+      networkStatus: netStatus
+    });
+  }
+
+  /**
    * Consulta al puente nativo de Android (window.DolarfyNative) si está disponible en la APK
    */
   _fetchFromAndroidNative(force = false) {
@@ -186,15 +249,7 @@ class ApiService {
         if (typeof window.DolarfyNative.requestLiveSync === 'function') {
           window.DolarfyNative.requestLiveSync(Boolean(force));
         }
-        if (typeof window.DolarfyNative.getCachedLivePayload === 'function') {
-          const raw = window.DolarfyNative.getCachedLivePayload();
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed && (parsed.bcv || parsed.binance)) {
-              return parsed;
-            }
-          }
-        }
+        return this._readNativePayloadOnly();
       }
     } catch (e) {}
     return null;
@@ -426,16 +481,22 @@ class ApiService {
     const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${country.id}`;
 
     if (!force) {
+      const nativeCached = this._readNativePayloadOnly();
       const cached = this.getCache(cacheKey);
       if (cached) {
+        if (nativeCached && typeof nativeCached.timestamp === 'number' && nativeCached.timestamp > (cached._meta?.cachedAt || 0)) {
+          const hydrated = this.hydrateFromNativeSync(country);
+          if (hydrated) return hydrated;
+        }
+        // Lanzar refresco silencioso en segundo plano para actualizar estado En línea / Desconectado y tasas frescas
         this.fetchFreshRates(country, cacheKey, false).catch(() => {});
         return cached;
       }
 
-      const stale = this.getCacheStale(cacheKey);
-      if (stale) {
+      const hydrated = this.hydrateFromNativeSync(country);
+      if (hydrated) {
         this.fetchFreshRates(country, cacheKey, false).catch(() => {});
-        return stale;
+        return hydrated;
       }
     }
 
@@ -482,17 +543,44 @@ class ApiService {
     const rates = JSON.parse(JSON.stringify(baseRates));
     const fetched = {};
     let anySkipped = false;
+    let anyRemoteSuccess = false;
+
+    const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
     // Valores previos para cálculo de variación
     const prevValues = {};
     Object.keys(rates).forEach(key => {
       const r = rates[key];
-      if (r && typeof r.value === 'number' && !isNaN(r.value)) {
+      if (r && typeof r.value === 'number' && !isNaN(r.value) && r.value > 0) {
         prevValues[key] = r.value;
       }
     });
 
     const nativeData = this._fetchFromAndroidNative(force);
+
+    if (isBrowserOffline) {
+      if (nativeData?.bcv?.status === 'ok' && nativeData.bcv.usd > 0) {
+        this.processBcvRates(rates, nativeData.bcv, this.getTodayIsoVet());
+        fetched.nativeBcv = true;
+      }
+      if (nativeData?.binance?.status === 'ok' && Array.isArray(nativeData.binance.prices) && nativeData.binance.prices.length > 0) {
+        const topPrices = nativeData.binance.prices.slice(0, Math.min(3, nativeData.binance.prices.length));
+        rates.paralelo.value = parseFloat((topPrices.reduce((a, b) => a + b, 0) / topPrices.length).toFixed(2));
+        fetched.nativeBinance = true;
+      }
+      if (Object.values(fetched).some(Boolean)) {
+        const stored = JSON.parse(JSON.stringify(rates));
+        delete stored._meta;
+        this.setCache(cacheKey, stored);
+      }
+      this._lastNetworkStatus = 'offline';
+      const hasData = this.hasValidRateValue(rates);
+      return this._decorate(rates, hasData ? 'offline' : 'empty', {
+        sources: fetched,
+        networkStatus: 'offline',
+        fetchedAt: this._lastFetchedAt || 0
+      });
+    }
 
     // Ejecución paralela de alta velocidad incluyendo scraping directo BCV en vivo
     const [proxyData, bcvDirectRes, binanceRes, dolarApiRes, histRes] = await Promise.allSettled([
@@ -592,13 +680,15 @@ class ApiService {
     // 3. BCV Oficial en Tiempo Real: elegir la fuente con Fecha Valor (isoDate) más reciente
     const bcvCandidates = [];
     if (nativeData?.bcv?.status === 'ok' && nativeData.bcv.usd > 0) {
-      bcvCandidates.push({ data: nativeData.bcv, flag: 'nativeBcv' });
+      bcvCandidates.push({ data: nativeData.bcv, flag: 'nativeBcv', fromFcm: Boolean(nativeData.bcv.fromFcm) });
     }
     if (proxyData.status === 'fulfilled' && proxyData.value?.bcv?.status === 'ok' && proxyData.value.bcv.usd > 0) {
       bcvCandidates.push({ data: proxyData.value.bcv, flag: 'phpBcv' });
+      anyRemoteSuccess = true;
     }
     if (bcvDirectRes.status === 'fulfilled' && bcvDirectRes.value?.status === 'ok' && bcvDirectRes.value.bcv?.usd > 0) {
       bcvCandidates.push({ data: bcvDirectRes.value.bcv, flag: 'webBcvDirect' });
+      anyRemoteSuccess = true;
     }
 
     let liveBcv = null;
@@ -627,9 +717,11 @@ class ApiService {
     } else if (proxyData.status === 'fulfilled' && proxyData.value?.binance?.status === 'ok' && Array.isArray(proxyData.value.binance.prices) && proxyData.value.binance.prices.length > 0) {
       binancePrices = proxyData.value.binance.prices;
       fetched.phpBinance = true;
+      anyRemoteSuccess = true;
     } else if (binanceRes.status === 'fulfilled' && binanceRes.value?.status === 'ok' && binanceRes.value.prices.length > 0) {
       binancePrices = binanceRes.value.prices;
       fetched.directBinance = true;
+      anyRemoteSuccess = true;
     }
 
     if (binancePrices && binancePrices.length > 0) {
@@ -652,15 +744,39 @@ class ApiService {
         const prev = prevValues[key];
         if (typeof prev === 'number' && prev > 0 && prev !== r.value) {
           r.change = parseFloat((((r.value - prev) / prev) * 100).toFixed(2));
+        } else if (r.change === null || r.change === undefined) {
+          r.change = 0;
         }
       }
     });
 
+    if (
+      fetched.dolarapi || fetched.dolarapiEuro || fetched.dolarapiParalelo ||
+      fetched.dolarapiHistHoy || fetched.dolarapiHistEuroHoy || fetched.dolarapiHistNext || fetched.dolarapiHistEuroNext
+    ) {
+      anyRemoteSuccess = true;
+    }
+    const hasRecentNativeLive = Boolean(
+      (fetched.nativeBcv || fetched.nativeBinance) &&
+      typeof nativeData?.timestamp === 'number' &&
+      (Date.now() - nativeData.timestamp) < 2 * 60 * 1000
+    );
+    if (hasRecentNativeLive) {
+      anyRemoteSuccess = true;
+    }
+
     const succeeded = Object.values(fetched).some(Boolean);
     const hasRecentLive = this._lastFetchedAt > 0 && (Date.now() - this._lastFetchedAt) < 3 * 60 * 1000;
-    const sourceLabel = (succeeded || (anySkipped && hasRecentLive)) ? 'live' : 'cache';
+    const isOnline = anyRemoteSuccess || (anySkipped && hasRecentLive && this._lastNetworkStatus === 'online');
+    const networkStatus = isOnline ? 'online' : 'offline';
+    this._lastNetworkStatus = networkStatus;
 
-    if (succeeded) {
+    const hasData = this.hasValidRateValue(rates);
+    const sourceLabel = isOnline
+      ? 'live'
+      : (hasData ? 'offline' : 'empty');
+
+    if (succeeded && hasData) {
       this._lastFetchedAt = Date.now();
       const stored = JSON.parse(JSON.stringify(rates));
       delete stored._meta;
@@ -670,6 +786,7 @@ class ApiService {
     return this._decorate(rates, sourceLabel, {
       sources: fetched,
       hasPhpProxy: this._hasPhpProxy,
+      networkStatus,
       fetchedAt: this._lastFetchedAt || Date.now()
     });
   }
@@ -743,27 +860,28 @@ class ApiService {
   hasValidRateValue(data) {
     if (!data || typeof data !== 'object') return false;
     return Object.values(data).some(r =>
-      r && typeof r === 'object' && typeof r.value === 'number' && !isNaN(r.value)
+      r && typeof r === 'object' && typeof r.value === 'number' && !isNaN(r.value) && r.value > 0
     );
   }
 
   _getLastKnownRates(country, extra = {}) {
+    this._lastNetworkStatus = 'offline';
     try {
-      if (this._lastRates) {
+      if (this._lastRates && this.hasValidRateValue(this._lastRates)) {
         const clone = JSON.parse(JSON.stringify(this._lastRates));
-        return this._decorate(clone, 'offline', { fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
+        return this._decorate(clone, 'offline', { networkStatus: 'offline', fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
       }
       const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${country.id}`;
       const stale = this.getCacheStale(cacheKey);
       if (stale) {
         const clone = JSON.parse(JSON.stringify(stale));
         delete clone._meta;
-        return this._decorate(clone, 'offline', { fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
+        return this._decorate(clone, 'offline', { networkStatus: 'offline', fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
       }
     } catch (e) {}
 
     const rates = JSON.parse(JSON.stringify(country.rates));
-    return this._decorate(rates, 'offline', { error: true, ...extra });
+    return this._decorate(rates, 'empty', { networkStatus: 'offline', error: true, ...extra });
   }
 
   getCache(key) {
@@ -775,7 +893,8 @@ class ApiService {
       if (typeof timestamp !== 'number' || !data) return null;
       if (Date.now() - timestamp < this.CACHE_TTL_MS && this.hasValidRateValue(data)) {
         const enriched = JSON.parse(JSON.stringify(data));
-        return this._decorate(enriched, 'live', { reused: true, cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp });
+        const net = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : (this._lastNetworkStatus || 'connecting');
+        return this._decorate(enriched, 'cache', { reused: true, cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp, networkStatus: net });
       }
     } catch (e) {}
     return null;
@@ -788,10 +907,11 @@ class ApiService {
       if (!raw) return null;
       const { timestamp, data } = JSON.parse(raw);
       if (typeof timestamp !== 'number' || !data) return null;
-      if (Date.now() - timestamp > this.STALE_MAX_AGE_MS) return null;
+      // Mantener indefinidamente la última tasa real guardada para uso offline sin caducidad destructiva
       if (this.hasValidRateValue(data)) {
         const enriched = JSON.parse(JSON.stringify(data));
-        return this._decorate(enriched, 'stale', { cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp });
+        const net = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : (this._lastNetworkStatus || 'connecting');
+        return this._decorate(enriched, 'cache', { cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp, networkStatus: net });
       }
     } catch (e) {}
     return null;

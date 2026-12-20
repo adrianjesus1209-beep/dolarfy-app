@@ -299,3 +299,20 @@ html.light div[class*="bg-[#161B22]"] {
   color: #0F172A !important;
 }
 
+/* Pantalla de licencias en modo claro */
+html.light #licenses-modal-screen {
+  background-color: #F4F6F9 !important;
+  color: #0F172A !important;
+}
+
+html.light #licenses-topbar {
+  background-color: rgba(255, 255, 255, 0.94) !important;
+  border-bottom-color: rgba(15, 23, 42, 0.08) !important;
+}
+
+html.light #licenses-modal-screen pre {
+  background-color: #FFFFFF !important;
+  border-color: rgba(15, 23, 42, 0.08) !important;
+  color: #334155 !important;
+}
+

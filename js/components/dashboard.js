@@ -78,15 +78,21 @@ export class DashboardView {
     let bannerSub = '';
 
     if (isManana) {
-      bannerText = (mainVal !== null && mainVal !== undefined)
+      bannerText = (mainVal !== null && mainVal !== undefined && mainVal > 0)
         ? `${this.cleanText(mainRate.name)} (${nextDayLabel}): ${formatCurrency(mainVal, mainRate.currency, 2)}`
-        : `${nextDayLabel}: Bs. — — —`;
+        : `${nextDayLabel}: --:--`;
       bannerSub = `Cotización oficial del Banco Central de Venezuela publicada para ${nextDayLabel}.`;
     } else {
-      bannerText = (mainVal !== null && mainVal !== undefined) ? `${this.cleanText(mainRate.name)}: ${formatCurrency(mainVal, mainRate.currency, 2)}` : `${mainRate.name}: Bs. — — —`;
-      bannerSub = mainVal
-        ? `Tasas de referencia en vivo actualizadas desde bcv.org.ve.`
-        : 'Cargando tasas en vivo...';
+      const hasMain = mainVal !== null && mainVal !== undefined && mainVal > 0;
+      const isOffline = rates?._meta?.networkStatus === 'offline';
+      bannerText = hasMain
+        ? `${this.cleanText(mainRate.name)}: ${formatCurrency(mainVal, mainRate.currency, 2)}`
+        : `${this.cleanText(mainRate.name)}: --:--`;
+      bannerSub = hasMain
+        ? `Tasas de referencia actualizadas desde bcv.org.ve.`
+        : (isOffline
+          ? 'Sin conexión. Conéctate para obtener la primera cotización.'
+          : 'Sincronizando tasas oficiales del BCV...');
 
       if (secondVal && mainVal && mainRate.currency === secondRate.currency) {
         const diff = Math.abs(secondVal - mainVal);
@@ -204,14 +210,18 @@ export class DashboardView {
 
   renderRateCard(rate, rates) {
     if (!rate) return '';
-    const isPositive = rate.change >= 0;
-    const badgeBg = isPositive ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-red-500/10 text-red-400 border-red-500/20';
-    const trendIcon = isPositive ? 'trending-up' : 'trending-down';
+    const hasChange = typeof rate.change === 'number' && !isNaN(rate.change);
+    const isPositive = hasChange ? rate.change >= 0 : true;
+    const badgeBg = !hasChange
+      ? 'bg-white/5 text-gray-400 border-white/10'
+      : (isPositive ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-red-500/10 text-red-400 border-red-500/20');
+    const trendIcon = !hasChange ? 'minus' : (isPositive ? 'trending-up' : 'trending-down');
+    const pctDisplay = hasChange ? formatPercentage(rate.change) : '--';
 
-    const isLoaded = rate.value !== null && rate.value !== undefined && !isNaN(rate.value);
+    const isLoaded = typeof rate.value === 'number' && !isNaN(rate.value) && rate.value > 0;
     const valueDisplay = isLoaded
       ? formatCurrency(rate.value, rate.currency, rate.value < 10 ? 4 : 2)
-      : `<span class="text-white/30 tracking-widest font-mono text-xl">— — —</span>`;
+      : `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
 
     return `
       <div id="card-${rate.id}" data-calc-rate="${rate.id}" data-calc-day="hoy" class="dash-rate-card glass-card-interactive rounded-2xl p-4 relative overflow-hidden transition-all duration-300 cursor-pointer" title="Toca para calcular con esta tasa">
@@ -228,7 +238,7 @@ export class DashboardView {
           <div class="flex items-center space-x-1.5">
             <span id="badge-${rate.id}" class="inline-flex items-center space-x-1 text-xs font-semibold px-2.5 py-1 rounded-full border ${badgeBg}">
               <i data-lucide="${trendIcon}" class="w-3.5 h-3.5"></i>
-              <span>${formatPercentage(rate.change)}</span>
+              <span>${pctDisplay}</span>
             </span>
             <button type="button" data-copy-rate="${rate.id}" data-copy-day="hoy" title="Copiar tasa" class="dash-copy-rate-btn p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-400 hover:text-cyan-400 transition-all active:scale-95 cursor-pointer">
               <i data-lucide="copy" class="w-3.5 h-3.5"></i>
@@ -237,12 +247,9 @@ export class DashboardView {
         </div>
 
         <div class="mt-4 flex justify-between items-end">
-          <div>
-            <p class="text-2xl font-extrabold text-white tracking-tight" id="val-${rate.id}">
-              ${valueDisplay}
-            </p>
-          </div>
-          <span id="src-${rate.id}" class="text-[10px] text-gray-500 font-medium">${this.getSourceLabel(rates)}</span>
+          <p class="text-2xl font-extrabold text-white tracking-tight" id="val-${rate.id}">
+            ${valueDisplay}
+          </p>
         </div>
       </div>
     `;
@@ -254,9 +261,9 @@ export class DashboardView {
     // Manejo especial para USDT / Crypto (Mercado 24/7 en tiempo real)
     if (rate.id === 'paralelo' || rate.type === 'crypto') {
       const liveVal = rate.value;
-      const valueDisplay = liveVal !== null && liveVal !== undefined && !isNaN(liveVal)
+      const valueDisplay = typeof liveVal === 'number' && !isNaN(liveVal) && liveVal > 0
         ? formatCurrency(liveVal, rate.currency, 2)
-        : `<span class="text-white/30 tracking-widest font-mono text-xl">— — —</span>`;
+        : `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
 
       return `
         <div id="card-next-${rate.id}" data-calc-rate="${rate.id}" data-calc-day="hoy" class="dash-rate-card glass-card-interactive rounded-2xl p-4 relative overflow-hidden transition-all duration-300 border-yellow-500/30 cursor-pointer" title="Toca para calcular con esta tasa">
@@ -306,7 +313,7 @@ export class DashboardView {
 
     const valueDisplay = val !== null && val !== undefined && !isNaN(val)
       ? formatCurrency(val, rate.currency, val < 10 ? 4 : 2)
-      : `<span class="text-white/30 tracking-widest font-mono text-xl">— — —</span>`;
+      : `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
 
     const badgeTag = hasOfficialNextDay
       ? '<span class="text-[10px] bg-emerald-500/20 text-emerald-300 font-semibold px-2 py-0.5 rounded-full flex items-center gap-1"><i data-lucide="check-circle" class="w-3 h-3 text-emerald-400"></i> Oficial BCV</span>'
@@ -451,47 +458,41 @@ export class DashboardView {
 
       const valEl = document.getElementById(`val-${key}`);
       if (valEl) {
-        const val = typeof display.value === 'number' && !isNaN(display.value) ? display.value : null;
-        const text = val !== null && val > 0
+        const val = typeof display.value === 'number' && !isNaN(display.value) && display.value > 0 ? display.value : null;
+        const text = val !== null
           ? formatCurrency(val, r.currency, val < 10 ? 4 : 2)
-          : '— — —';
+          : '--:--';
         if (valEl.dataset.last !== text) {
           valEl.dataset.last = text;
-          valEl.textContent = text;
+          if (val !== null) {
+            valEl.textContent = text;
+          } else {
+            valEl.innerHTML = `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
+          }
         }
       }
 
       const badgeEl = document.getElementById(isManana ? `badge-next-${key}` : `badge-${key}`);
       if (badgeEl) {
-        const change = typeof display.change === 'number' ? display.change : 0;
-        const isPositive = change >= 0;
-        const pctText = formatPercentage(change);
+        const hasChange = typeof display.change === 'number' && !isNaN(display.change);
+        const isPositive = hasChange ? display.change >= 0 : true;
+        const pctText = hasChange ? formatPercentage(display.change) : '--';
         const txtEl = badgeEl.querySelector('span');
         if (txtEl && txtEl.textContent !== pctText) txtEl.textContent = pctText;
 
         const iconEl = badgeEl.querySelector('i');
-        const nextIcon = isPositive ? 'trending-up' : 'trending-down';
+        const nextIcon = !hasChange ? 'minus' : (isPositive ? 'trending-up' : 'trending-down');
         if (iconEl && iconEl.getAttribute('data-lucide') !== nextIcon) {
           iconEl.setAttribute('data-lucide', nextIcon);
           iconsChanged = true;
         }
 
-        const targetClass = isPositive ? 'bg-emerald-500/10' : 'bg-red-500/10';
-        if (badgeEl.className.includes('bg-emerald-500/10') !== isPositive ||
-            badgeEl.className.includes('bg-red-500/10') !== !isPositive) {
-          badgeEl.className = badgeEl.className
-            .replace(/bg-(?:emerald|red)-500\/10\s+text-(?:emerald|red)-400\s+border-(?:emerald|red)-500\/20/,
-              `${targetClass} text-${isPositive ? 'emerald' : 'red'}-400 border-${isPositive ? 'emerald' : 'red'}-500/20`);
-        }
-      }
-
-      const srcEl = document.getElementById(`src-${key}`);
-      if (srcEl) {
-        const label = this.getSourceLabel(rates);
-        if (srcEl.dataset.src !== label) {
-          srcEl.dataset.src = label;
-          srcEl.innerHTML = label;
-        }
+        const nextBadgeClasses = !hasChange
+          ? 'bg-white/5 text-gray-400 border-white/10'
+          : (isPositive
+            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+            : 'bg-red-500/10 text-red-400 border-red-500/20');
+        badgeEl.className = `inline-flex items-center space-x-1 text-xs font-semibold px-2.5 py-1 rounded-full border ${nextBadgeClasses}`;
       }
 
       if (isManana && !isCrypto && r.nextDay && r.nextDay.published) {

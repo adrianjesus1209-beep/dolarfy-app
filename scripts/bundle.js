@@ -16,6 +16,7 @@ const files = [
   'js/mockData.js',
   'js/components/notificationModal.js',
   'js/components/countryModal.js',
+  'js/components/licensesModal.js',
   'js/components/aboutModal.js',
   'js/components/dashboard.js',
   'js/components/calculator.js',

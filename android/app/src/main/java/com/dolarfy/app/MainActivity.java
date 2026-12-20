@@ -16,19 +16,29 @@ import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.BridgeActivity;
 
+import java.lang.ref.WeakReference;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class MainActivity extends BridgeActivity {
+    private static volatile WeakReference<MainActivity> activeInstance = new WeakReference<>(null);
     private ScheduledExecutorService scheduler;
     private final AtomicBoolean syncInFlight = new AtomicBoolean(false);
     private long lastSyncMs = 0L;
 
+    public static void notifyWebViewFromFcm() {
+        MainActivity activity = activeInstance.get();
+        if (activity != null) {
+            activity.notifyWebView();
+        }
+    }
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        activeInstance = new WeakReference<>(this);
 
         Context appContext = getApplicationContext();
         BcvNativeHelper.ensureNotificationChannel(appContext);
@@ -55,6 +65,7 @@ public class MainActivity extends BridgeActivity {
         Context appContext = getApplicationContext();
         BcvNativeHelper.markNotifiedFromFcmBundle(appContext, intent != null ? intent.getExtras() : null);
         BcvNativeHelper.syncFromActiveNotifications(appContext);
+        notifyWebView();
         triggerAsyncSync(true);
     }
 
@@ -62,6 +73,7 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         BcvNativeHelper.syncFromActiveNotifications(getApplicationContext());
+        notifyWebView();
         triggerAsyncSync(true);
     }
 
@@ -77,6 +89,9 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
+        if (activeInstance.get() == this) {
+            activeInstance.clear();
+        }
         if (scheduler != null) {
             scheduler.shutdownNow();
             scheduler = null;

@@ -1,5 +1,5 @@
 import { APP_VERSION } from '../constants.js';
-import { showDialogModal } from '../utils/toast.js';
+import { licensesModal } from './licensesModal.js';
 
 export class AboutModal {
   constructor() {
@@ -135,11 +135,7 @@ export class AboutModal {
     closeBtn?.addEventListener('click', () => this.close());
 
     openSourceBtn?.addEventListener('click', () => {
-      showDialogModal({
-        title: 'Licencias de Código Abierto',
-        body: 'Dolarfy hace uso de librerías de código abierto incluyendo Lucide Icons, ApexCharts, TailwindCSS y bibliotecas de utilidades bajo licencia MIT.',
-        icon: 'file-text'
-      });
+      licensesModal.open();
     });
   }
 }

@@ -7,7 +7,7 @@
  * Constantes globales de Dolarfy
  */
 
-const APP_VERSION = '1.0.24';
+const APP_VERSION = '1.0.25';
 
 // Clave de caché de tasas en localStorage. v4: soporte directo BCV en vivo + notificaciones exactas.
 const RATES_CACHE_VERSION = 'v4';
@@ -511,8 +511,8 @@ const COUNTRIES_DATA = [
         id: 'bcv',
         name: 'Dólar Oficial (BCV)',
         code: 'USD/VES',
-        value: 918.77,
-        change: 0.11,
+        value: null,
+        change: null,
         currency: 'VES',
         type: 'official',
         icon: 'building-2',
@@ -522,8 +522,8 @@ const COUNTRIES_DATA = [
         id: 'paralelo',
         name: 'USDT (Binance P2P)',
         code: 'USDT/VES',
-        value: 1092.90,
-        change: 0.35,
+        value: null,
+        change: null,
         currency: 'VES',
         type: 'crypto',
         icon: 'coins',
@@ -533,8 +533,8 @@ const COUNTRIES_DATA = [
         id: 'euro',
         name: 'Euro Oficial (BCV)',
         code: 'EUR/VES',
-        value: 1009.07,
-        change: 0.16,
+        value: null,
+        change: null,
         currency: 'VES',
         type: 'official',
         icon: 'euro',
@@ -792,11 +792,11 @@ const BACKOFF_MAX_MS = 60 * 1000;
 class ApiService {
   constructor() {
     this.CACHE_TTL_MS = 30 * 1000;                      // 30s
-    this.STALE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;    // 7 días máximo
     this.isSyncing = false;
     this._inflightPromise = null;
     this._lastRates = null;
     this._lastFetchedAt = 0;
+    this._lastNetworkStatus = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : 'connecting';
     this._sourceState = {};
     this._hasPhpProxy = null;                           // null: no probado, true/false: verificado
   }
@@ -872,6 +872,69 @@ class ApiService {
   }
 
   /**
+   * Lee el último payload nativo cacheado en Android sin forzar petición de red
+   */
+  _readNativePayloadOnly() {
+    try {
+      if (typeof window !== 'undefined' && window.DolarfyNative && typeof window.DolarfyNative.getCachedLivePayload === 'function') {
+        const raw = window.DolarfyNative.getCachedLivePayload();
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && (parsed.bcv || parsed.binance)) {
+            return parsed;
+          }
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  /**
+   * Hidrata sincrónicamente tasas guardadas por FCM o sync nativo antes del primer render (0 ms)
+   */
+  hydrateFromNativeSync(country) {
+    const nativeData = this._readNativePayloadOnly();
+    if (!nativeData) return null;
+
+    const baseRates = country?.rates ? JSON.parse(JSON.stringify(country.rates)) : null;
+    if (!baseRates) return null;
+
+    const todayIso = this.getTodayIsoVet();
+    let applied = false;
+
+    if (nativeData.bcv && nativeData.bcv.status === 'ok' && nativeData.bcv.usd > 0) {
+      this.processBcvRates(baseRates, nativeData.bcv, todayIso);
+      applied = true;
+    }
+
+    if (nativeData.binance && nativeData.binance.status === 'ok' && Array.isArray(nativeData.binance.prices) && nativeData.binance.prices.length > 0) {
+      const topPrices = nativeData.binance.prices.slice(0, Math.min(3, nativeData.binance.prices.length));
+      baseRates.paralelo.value = parseFloat((topPrices.reduce((a, b) => a + b, 0) / topPrices.length).toFixed(2));
+      applied = true;
+    }
+
+    if (!applied) return null;
+
+    const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${country.id}`;
+    const ts = typeof nativeData.timestamp === 'number' ? nativeData.timestamp : Date.now();
+    const stored = JSON.parse(JSON.stringify(baseRates));
+    delete stored._meta;
+    this.setCache(cacheKey, stored);
+
+    this._lastRates = JSON.parse(JSON.stringify(stored));
+    this._lastFetchedAt = ts;
+
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const netStatus = isOffline ? 'offline' : (this._lastNetworkStatus || 'connecting');
+    return this._decorate(baseRates, nativeData.bcv?.fromFcm ? 'cache' : 'cache', {
+      cachedAt: ts,
+      fetchedAt: ts,
+      fromFcm: Boolean(nativeData.bcv?.fromFcm),
+      networkStatus: netStatus
+    });
+  }
+
+  /**
    * Consulta al puente nativo de Android (window.DolarfyNative) si está disponible en la APK
    */
   _fetchFromAndroidNative(force = false) {
@@ -880,15 +943,7 @@ class ApiService {
         if (typeof window.DolarfyNative.requestLiveSync === 'function') {
           window.DolarfyNative.requestLiveSync(Boolean(force));
         }
-        if (typeof window.DolarfyNative.getCachedLivePayload === 'function') {
-          const raw = window.DolarfyNative.getCachedLivePayload();
-          if (raw) {
-            const parsed = JSON.parse(raw);
-            if (parsed && (parsed.bcv || parsed.binance)) {
-              return parsed;
-            }
-          }
-        }
+        return this._readNativePayloadOnly();
       }
     } catch (e) {}
     return null;
@@ -1120,16 +1175,22 @@ class ApiService {
     const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${country.id}`;
 
     if (!force) {
+      const nativeCached = this._readNativePayloadOnly();
       const cached = this.getCache(cacheKey);
       if (cached) {
+        if (nativeCached && typeof nativeCached.timestamp === 'number' && nativeCached.timestamp > (cached._meta?.cachedAt || 0)) {
+          const hydrated = this.hydrateFromNativeSync(country);
+          if (hydrated) return hydrated;
+        }
+        // Lanzar refresco silencioso en segundo plano para actualizar estado En línea / Desconectado y tasas frescas
         this.fetchFreshRates(country, cacheKey, false).catch(() => {});
         return cached;
       }
 
-      const stale = this.getCacheStale(cacheKey);
-      if (stale) {
+      const hydrated = this.hydrateFromNativeSync(country);
+      if (hydrated) {
         this.fetchFreshRates(country, cacheKey, false).catch(() => {});
-        return stale;
+        return hydrated;
       }
     }
 
@@ -1176,17 +1237,44 @@ class ApiService {
     const rates = JSON.parse(JSON.stringify(baseRates));
     const fetched = {};
     let anySkipped = false;
+    let anyRemoteSuccess = false;
+
+    const isBrowserOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
 
     // Valores previos para cálculo de variación
     const prevValues = {};
     Object.keys(rates).forEach(key => {
       const r = rates[key];
-      if (r && typeof r.value === 'number' && !isNaN(r.value)) {
+      if (r && typeof r.value === 'number' && !isNaN(r.value) && r.value > 0) {
         prevValues[key] = r.value;
       }
     });
 
     const nativeData = this._fetchFromAndroidNative(force);
+
+    if (isBrowserOffline) {
+      if (nativeData?.bcv?.status === 'ok' && nativeData.bcv.usd > 0) {
+        this.processBcvRates(rates, nativeData.bcv, this.getTodayIsoVet());
+        fetched.nativeBcv = true;
+      }
+      if (nativeData?.binance?.status === 'ok' && Array.isArray(nativeData.binance.prices) && nativeData.binance.prices.length > 0) {
+        const topPrices = nativeData.binance.prices.slice(0, Math.min(3, nativeData.binance.prices.length));
+        rates.paralelo.value = parseFloat((topPrices.reduce((a, b) => a + b, 0) / topPrices.length).toFixed(2));
+        fetched.nativeBinance = true;
+      }
+      if (Object.values(fetched).some(Boolean)) {
+        const stored = JSON.parse(JSON.stringify(rates));
+        delete stored._meta;
+        this.setCache(cacheKey, stored);
+      }
+      this._lastNetworkStatus = 'offline';
+      const hasData = this.hasValidRateValue(rates);
+      return this._decorate(rates, hasData ? 'offline' : 'empty', {
+        sources: fetched,
+        networkStatus: 'offline',
+        fetchedAt: this._lastFetchedAt || 0
+      });
+    }
 
     // Ejecución paralela de alta velocidad incluyendo scraping directo BCV en vivo
     const [proxyData, bcvDirectRes, binanceRes, dolarApiRes, histRes] = await Promise.allSettled([
@@ -1286,13 +1374,15 @@ class ApiService {
     // 3. BCV Oficial en Tiempo Real: elegir la fuente con Fecha Valor (isoDate) más reciente
     const bcvCandidates = [];
     if (nativeData?.bcv?.status === 'ok' && nativeData.bcv.usd > 0) {
-      bcvCandidates.push({ data: nativeData.bcv, flag: 'nativeBcv' });
+      bcvCandidates.push({ data: nativeData.bcv, flag: 'nativeBcv', fromFcm: Boolean(nativeData.bcv.fromFcm) });
     }
     if (proxyData.status === 'fulfilled' && proxyData.value?.bcv?.status === 'ok' && proxyData.value.bcv.usd > 0) {
       bcvCandidates.push({ data: proxyData.value.bcv, flag: 'phpBcv' });
+      anyRemoteSuccess = true;
     }
     if (bcvDirectRes.status === 'fulfilled' && bcvDirectRes.value?.status === 'ok' && bcvDirectRes.value.bcv?.usd > 0) {
       bcvCandidates.push({ data: bcvDirectRes.value.bcv, flag: 'webBcvDirect' });
+      anyRemoteSuccess = true;
     }
 
     let liveBcv = null;
@@ -1321,9 +1411,11 @@ class ApiService {
     } else if (proxyData.status === 'fulfilled' && proxyData.value?.binance?.status === 'ok' && Array.isArray(proxyData.value.binance.prices) && proxyData.value.binance.prices.length > 0) {
       binancePrices = proxyData.value.binance.prices;
       fetched.phpBinance = true;
+      anyRemoteSuccess = true;
     } else if (binanceRes.status === 'fulfilled' && binanceRes.value?.status === 'ok' && binanceRes.value.prices.length > 0) {
       binancePrices = binanceRes.value.prices;
       fetched.directBinance = true;
+      anyRemoteSuccess = true;
     }
 
     if (binancePrices && binancePrices.length > 0) {
@@ -1346,15 +1438,39 @@ class ApiService {
         const prev = prevValues[key];
         if (typeof prev === 'number' && prev > 0 && prev !== r.value) {
           r.change = parseFloat((((r.value - prev) / prev) * 100).toFixed(2));
+        } else if (r.change === null || r.change === undefined) {
+          r.change = 0;
         }
       }
     });
 
+    if (
+      fetched.dolarapi || fetched.dolarapiEuro || fetched.dolarapiParalelo ||
+      fetched.dolarapiHistHoy || fetched.dolarapiHistEuroHoy || fetched.dolarapiHistNext || fetched.dolarapiHistEuroNext
+    ) {
+      anyRemoteSuccess = true;
+    }
+    const hasRecentNativeLive = Boolean(
+      (fetched.nativeBcv || fetched.nativeBinance) &&
+      typeof nativeData?.timestamp === 'number' &&
+      (Date.now() - nativeData.timestamp) < 2 * 60 * 1000
+    );
+    if (hasRecentNativeLive) {
+      anyRemoteSuccess = true;
+    }
+
     const succeeded = Object.values(fetched).some(Boolean);
     const hasRecentLive = this._lastFetchedAt > 0 && (Date.now() - this._lastFetchedAt) < 3 * 60 * 1000;
-    const sourceLabel = (succeeded || (anySkipped && hasRecentLive)) ? 'live' : 'cache';
+    const isOnline = anyRemoteSuccess || (anySkipped && hasRecentLive && this._lastNetworkStatus === 'online');
+    const networkStatus = isOnline ? 'online' : 'offline';
+    this._lastNetworkStatus = networkStatus;
 
-    if (succeeded) {
+    const hasData = this.hasValidRateValue(rates);
+    const sourceLabel = isOnline
+      ? 'live'
+      : (hasData ? 'offline' : 'empty');
+
+    if (succeeded && hasData) {
       this._lastFetchedAt = Date.now();
       const stored = JSON.parse(JSON.stringify(rates));
       delete stored._meta;
@@ -1364,6 +1480,7 @@ class ApiService {
     return this._decorate(rates, sourceLabel, {
       sources: fetched,
       hasPhpProxy: this._hasPhpProxy,
+      networkStatus,
       fetchedAt: this._lastFetchedAt || Date.now()
     });
   }
@@ -1437,27 +1554,28 @@ class ApiService {
   hasValidRateValue(data) {
     if (!data || typeof data !== 'object') return false;
     return Object.values(data).some(r =>
-      r && typeof r === 'object' && typeof r.value === 'number' && !isNaN(r.value)
+      r && typeof r === 'object' && typeof r.value === 'number' && !isNaN(r.value) && r.value > 0
     );
   }
 
   _getLastKnownRates(country, extra = {}) {
+    this._lastNetworkStatus = 'offline';
     try {
-      if (this._lastRates) {
+      if (this._lastRates && this.hasValidRateValue(this._lastRates)) {
         const clone = JSON.parse(JSON.stringify(this._lastRates));
-        return this._decorate(clone, 'offline', { fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
+        return this._decorate(clone, 'offline', { networkStatus: 'offline', fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
       }
       const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${country.id}`;
       const stale = this.getCacheStale(cacheKey);
       if (stale) {
         const clone = JSON.parse(JSON.stringify(stale));
         delete clone._meta;
-        return this._decorate(clone, 'offline', { fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
+        return this._decorate(clone, 'offline', { networkStatus: 'offline', fetchedAt: this._lastFetchedAt || Date.now(), ...extra });
       }
     } catch (e) {}
 
     const rates = JSON.parse(JSON.stringify(country.rates));
-    return this._decorate(rates, 'offline', { error: true, ...extra });
+    return this._decorate(rates, 'empty', { networkStatus: 'offline', error: true, ...extra });
   }
 
   getCache(key) {
@@ -1469,7 +1587,8 @@ class ApiService {
       if (typeof timestamp !== 'number' || !data) return null;
       if (Date.now() - timestamp < this.CACHE_TTL_MS && this.hasValidRateValue(data)) {
         const enriched = JSON.parse(JSON.stringify(data));
-        return this._decorate(enriched, 'live', { reused: true, cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp });
+        const net = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : (this._lastNetworkStatus || 'connecting');
+        return this._decorate(enriched, 'cache', { reused: true, cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp, networkStatus: net });
       }
     } catch (e) {}
     return null;
@@ -1482,10 +1601,11 @@ class ApiService {
       if (!raw) return null;
       const { timestamp, data } = JSON.parse(raw);
       if (typeof timestamp !== 'number' || !data) return null;
-      if (Date.now() - timestamp > this.STALE_MAX_AGE_MS) return null;
+      // Mantener indefinidamente la última tasa real guardada para uso offline sin caducidad destructiva
       if (this.hasValidRateValue(data)) {
         const enriched = JSON.parse(JSON.stringify(data));
-        return this._decorate(enriched, 'stale', { cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp });
+        const net = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : (this._lastNetworkStatus || 'connecting');
+        return this._decorate(enriched, 'cache', { cachedAt: timestamp, fetchedAt: this._lastFetchedAt || timestamp, networkStatus: net });
       }
     } catch (e) {}
     return null;
@@ -1967,83 +2087,121 @@ class RatesEngine {
     this._timer = null;
     this._hydrateCacheSync();
     this._bindNativeBridge();
-    this.syncRealRates(true);
+    this._bindNetworkEvents();
+    this.syncRealRates(false);
     this._startPolling();
   }
 
   _bindNativeBridge() {
     if (typeof window !== 'undefined') {
       window.__onDolarfyNativeSync = () => {
+        const current = this.getCurrentCountry();
+        const hydrated = apiService.hydrateFromNativeSync(current);
+        if (hydrated) {
+          current.rates = hydrated;
+          this._notify(null, 'rates_refreshed');
+        }
         this.syncRealRates(false);
       };
     }
   }
 
+  _bindNetworkEvents() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', () => {
+        const current = this.getCurrentCountry();
+        if (current.rates?._meta) {
+          current.rates._meta.networkStatus = 'connecting';
+        }
+        this._notify(null, 'network_status');
+        this.syncRealRates(true);
+      });
+      window.addEventListener('offline', () => {
+        const current = this.getCurrentCountry();
+        if (current.rates?._meta) {
+          current.rates._meta.networkStatus = 'offline';
+        }
+        this._notify(null, 'network_status');
+      });
+    }
+  }
+
   _hydrateCacheSync() {
     const current = this.getCurrentCountry();
+    const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
     try {
-      if (typeof localStorage === 'undefined') return;
+      if (typeof localStorage !== 'undefined') {
+        const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
 
-      const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
-
-      // Limpiar entradas de versiones anteriores del caché
-      const toRemove = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith('dolarfy_rates_cache_') && key !== cacheKey) {
-          toRemove.push(key);
-        }
-      }
-      toRemove.forEach(k => { try { localStorage.removeItem(k); } catch {} });
-
-      const raw = localStorage.getItem(cacheKey);
-      if (!raw) return;
-
-      const parsed = JSON.parse(raw);
-      const data = parsed.data || parsed;
-      const hasValidRates = data && typeof data === 'object' &&
-        Object.values(data).some(r => r && typeof r === 'object' &&
-          typeof r.value === 'number' && !isNaN(r.value));
-
-      if (!hasValidRates) return;
-
-      // Descartar caché de más de 7 días
-      const cachedAt = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
-      if (cachedAt > 0 && Date.now() - cachedAt > 7 * 24 * 60 * 60 * 1000) {
-        localStorage.removeItem(cacheKey);
-        return;
-      }
-
-      // Fecha de hoy en VET (UTC-4)
-      const now = new Date();
-      const vetOffsetMs = -4 * 60 * 60 * 1000;
-      const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-      const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
-
-      // Preservar datos válidos de nextDay y sanitizar cotizaciones USDT desactualizadas
-      Object.keys(data).forEach(k => {
-        const item = data[k];
-        if (item && typeof item === 'object') {
-          if (item.nextDay && (!item.nextDay.value || item.nextDay.value <= 0)) {
-            item.nextDay = null;
-          }
-          // Descartar nextDay fabricados por versiones antiguas (publicación falsa con la tasa de hoy)
-          if (item.nextDay && /^Oficial BCV \((Lunes|Martes|Mi[ée]rcoles|Jueves|Viernes)\)$/i.test(String(item.nextDay.date || ''))) {
-            item.nextDay = null;
-          }
-          // Descartar pronósticos cuya Fecha Valor ya pasó o corresponde al día actual
-          if (item.nextDay && item.nextDay._iso && String(item.nextDay._iso) <= todayIso) {
-            item.nextDay = null;
+        // Limpiar entradas de versiones anteriores del caché
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const key = localStorage.key(i);
+          if (key && key.startsWith('dolarfy_rates_cache_') && key !== cacheKey) {
+            toRemove.push(key);
           }
         }
-      });
+        toRemove.forEach(k => { try { localStorage.removeItem(k); } catch {} });
 
-      current.rates = { ...this.countries[0].rates, ...data };
+        const raw = localStorage.getItem(cacheKey);
+        let cachedTs = 0;
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          const data = parsed.data || parsed;
+          const hasValidRates = data && typeof data === 'object' &&
+            Object.values(data).some(r => r && typeof r === 'object' &&
+              typeof r.value === 'number' && !isNaN(r.value) && r.value > 0);
+
+          if (hasValidRates) {
+            cachedTs = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
+
+            // Fecha de hoy en VET (UTC-4)
+            const now = new Date();
+            const vetOffsetMs = -4 * 60 * 60 * 1000;
+            const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
+            const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+
+            Object.keys(data).forEach(k => {
+              const item = data[k];
+              if (item && typeof item === 'object') {
+                if (item.nextDay && (!item.nextDay.value || item.nextDay.value <= 0)) {
+                  item.nextDay = null;
+                }
+                if (item.nextDay && /^Oficial BCV \((Lunes|Martes|Mi[ée]rcoles|Jueves|Viernes)\)$/i.test(String(item.nextDay.date || ''))) {
+                  item.nextDay = null;
+                }
+                if (item.nextDay && item.nextDay._iso && String(item.nextDay._iso) <= todayIso) {
+                  item.nextDay = null;
+                }
+              }
+            });
+
+            current.rates = { ...this.countries[0].rates, ...data };
+            apiService._lastRates = JSON.parse(JSON.stringify(current.rates));
+            if (cachedTs > 0) apiService._lastFetchedAt = cachedTs;
+          }
+        }
+
+        // Si el puente nativo Android tiene datos más recientes (ej. por push FCM), hidratarlos en 0 ms
+        const nativePayload = apiService._readNativePayloadOnly();
+        const nativeTs = typeof nativePayload?.timestamp === 'number' ? nativePayload.timestamp : 0;
+        if (nativePayload && (nativeTs > cachedTs || !apiService.hasValidRateValue(current.rates))) {
+          const hydrated = apiService.hydrateFromNativeSync(current);
+          if (hydrated) {
+            current.rates = hydrated;
+          }
+        }
+      }
     } catch (e) {
       console.warn('Error al cargar caché inicial:', e);
     } finally {
       if (!current.rates._meta) {
-        current.rates._meta = { source: 'placeholder', placeholder: true, fetchedAt: 0 };
+        const hasValid = apiService.hasValidRateValue(current.rates);
+        current.rates._meta = {
+          source: hasValid ? 'cache' : 'empty',
+          networkStatus: isOffline ? 'offline' : 'connecting',
+          fetchedAt: apiService._lastFetchedAt || 0
+        };
       }
     }
   }
@@ -2051,6 +2209,7 @@ class RatesEngine {
   hasRatesChanged(oldRates, newRates) {
     if (!oldRates || !newRates) return true;
     if ((oldRates._meta?.source || '') !== (newRates._meta?.source || '')) return true;
+    if ((oldRates._meta?.networkStatus || '') !== (newRates._meta?.networkStatus || '')) return true;
     const keys = ['bcv', 'paralelo', 'euro'];
     for (const k of keys) {
       const o = oldRates[k];
@@ -2071,12 +2230,20 @@ class RatesEngine {
     const current = this.getCurrentCountry();
     try {
       const oldRates = JSON.parse(JSON.stringify(current.rates));
-      const rates = await apiService.fetchRatesForCountry(current, force);
+      const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
+      // Si ya tenemos caché inicial en memoria, ir directo a fetchFreshRates en silencio (respetando TTL de cada fuente)
+      // para garantizar actualización de estado En línea/Desconectado sin bloquear el render.
+      const rates = (force || apiService.hasValidRateValue(current.rates))
+        ? await apiService.fetchFreshRates(current, cacheKey, force)
+        : await apiService.fetchRatesForCountry(current, false);
       if (rates) {
+        const netChanged = (oldRates._meta?.networkStatus || '') !== (rates._meta?.networkStatus || '');
         const changed = this.hasRatesChanged(oldRates, rates);
         current.rates = rates;
         if (changed || force) {
           this._notify(null, 'rates_refreshed');
+        } else if (netChanged) {
+          this._notify(null, 'network_status');
         }
       }
     } catch (e) {
@@ -2437,6 +2604,187 @@ class CountryModal {
 const countryModal = new CountryModal();
 
 
+  // --- js/components/licensesModal.js ---
+
+
+const LICENSE_TEXTS = {
+  MIT: (holder) => `MIT License
+
+Copyright (c) ${holder}
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.`,
+
+  ISC: (holder) => `ISC License
+
+Copyright (c) ${holder}
+
+Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.`,
+
+  'Apache-2.0': (holder) => `Apache License, Version 2.0
+
+Copyright ${holder}
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with the License. You may obtain a copy of the License at:
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language governing permissions and limitations under the License.`,
+
+  'OFL-1.1': (holder) => `SIL Open Font License, Version 1.1
+
+Copyright ${holder}
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1. Permission is hereby granted, free of charge, to any person obtaining a copy of the Font Software, to use, study, copy, merge, embed, modify, redistribute, and sell modified and unmodified copies of the Font Software, subject to the conditions of the SIL Open Font License 1.1:
+
+https://openfontlicense.org`
+};
+
+const OPEN_SOURCE_PACKAGES = [
+  { name: '@capacitor/android', version: '8.6.0', spdx: 'MIT', holder: 'Ionic / Drifty Co.' },
+  { name: '@capacitor/core', version: '8.6.0', spdx: 'MIT', holder: 'Ionic / Drifty Co.' },
+  { name: '@svgdotjs/svg.js', version: '3.x', spdx: 'MIT', holder: '2016-2019 Wout Fierens' },
+  { name: 'androidx.activity', version: '1.11.0', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.appcompat', version: '1.7.1', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.coordinatorlayout', version: '1.3.0', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.core', version: '1.17.0', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.core:core-splashscreen', version: '1.2.0', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.fragment', version: '1.8.9', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.webkit', version: '1.14.0', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'androidx.work:work-runtime', version: '2.9.1', spdx: 'Apache-2.0', holder: 'The Android Open Source Project' },
+  { name: 'apexcharts', version: '3.49.1', spdx: 'MIT', holder: '2018-2024 ApexCharts' },
+  { name: 'firebase-messaging (firebase-bom)', version: '33.7.0', spdx: 'Apache-2.0', holder: 'Google LLC' },
+  { name: 'lucide', version: '1.43.0', spdx: 'ISC', holder: 'Lucide Contributors' },
+  { name: 'org.apache.cordova:framework', version: '14.0.1', spdx: 'Apache-2.0', holder: 'The Apache Software Foundation' },
+  { name: 'Plus Jakarta Sans', version: '2.x', spdx: 'OFL-1.1', holder: 'Tokotype' },
+  { name: 'tailwindcss', version: '3.4.10', spdx: 'MIT', holder: 'Tailwind Labs, Inc.' }
+];
+
+class LicensesModal {
+  constructor() {
+    this.modalEl = null;
+    this.selectedPkg = null;
+  }
+
+  init() {
+    let container = document.getElementById('licenses-modal-container');
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'licenses-modal-container';
+      document.body.appendChild(container);
+    }
+    this.modalEl = container;
+  }
+
+  open() {
+    this.selectedPkg = null;
+    this.init();
+    this.render();
+    if (window.lucide) window.lucide.createIcons();
+  }
+
+  close() {
+    this.selectedPkg = null;
+    if (this.modalEl) {
+      this.modalEl.innerHTML = '';
+    }
+  }
+
+  render() {
+    if (!this.modalEl) return;
+
+    const isDetail = Boolean(this.selectedPkg);
+    const title = isDetail ? this.selectedPkg.name : 'Licencias';
+
+    const listBody = `
+      <div class="flex-1 overflow-y-auto px-5 pb-10">
+        <!-- Cabecera centrada estilo LicensePage -->
+        <div class="py-8 text-center space-y-1">
+          <h2 class="text-2xl font-extrabold text-white tracking-tight">Dolarfy</h2>
+          <p class="text-xs font-medium text-gray-400">${APP_VERSION}</p>
+          <p class="text-xs font-medium text-gray-400 pt-2">Dolarfy Mobile</p>
+          <p class="text-xs font-semibold text-gray-300 pt-3">Powered by Capacitor</p>
+        </div>
+
+        <!-- Listado de librerías -->
+        <div class="max-w-md mx-auto divide-y divide-white/5">
+          ${OPEN_SOURCE_PACKAGES.map((pkg, idx) => `
+            <button type="button" data-license-idx="${idx}" class="w-full py-4 px-2 flex items-center justify-between text-left hover:bg-white/5 rounded-xl transition-colors cursor-pointer group">
+              <div>
+                <div class="text-sm font-semibold text-white group-hover:text-cyan-400 transition-colors">${pkg.name}</div>
+                <div class="text-xs text-gray-400 mt-0.5">1 licencia &middot; ${pkg.spdx} &middot; v${pkg.version}</div>
+              </div>
+              <i data-lucide="chevron-right" class="w-4 h-4 text-gray-500 group-hover:text-cyan-400 shrink-0 transition-colors"></i>
+            </button>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    const detailBody = isDetail ? `
+      <div class="flex-1 overflow-y-auto px-5 py-6">
+        <div class="max-w-md mx-auto space-y-4">
+          <div class="bg-[#111622] border border-white/10 rounded-2xl p-4">
+            <span class="text-[11px] font-semibold text-cyan-400 uppercase tracking-wider">${this.selectedPkg.spdx} &middot; v${this.selectedPkg.version}</span>
+            <h3 class="text-base font-extrabold text-white mt-0.5">${this.selectedPkg.name}</h3>
+            <p class="text-xs text-gray-400 mt-1">${this.selectedPkg.holder}</p>
+          </div>
+          <pre class="text-[11px] text-gray-300 leading-relaxed whitespace-pre-wrap font-sans bg-black/40 border border-white/5 rounded-2xl p-4">${LICENSE_TEXTS[this.selectedPkg.spdx](this.selectedPkg.holder)}</pre>
+        </div>
+      </div>
+    ` : '';
+
+    this.modalEl.innerHTML = `
+      <div id="licenses-modal-screen" class="fixed inset-0 z-[120] bg-[#0B0E14] flex flex-col animate-fade-in">
+        <!-- Top Bar -->
+        <div id="licenses-topbar" class="safe-top sticky top-0 z-10 bg-[#0B0E14]/95 backdrop-blur-xl border-b border-white/10 px-4 py-3.5 flex items-center space-x-3">
+          <button id="licenses-back-btn" type="button" aria-label="Volver" class="p-1.5 -ml-1.5 rounded-xl text-white hover:bg-white/10 transition-colors cursor-pointer active:scale-95">
+            <i data-lucide="arrow-left" class="w-5 h-5"></i>
+          </button>
+          <h3 class="text-base font-extrabold text-white tracking-tight truncate">${title}</h3>
+        </div>
+
+        ${isDetail ? detailBody : listBody}
+      </div>
+    `;
+
+    this.attachEvents();
+  }
+
+  attachEvents() {
+    const backBtn = document.getElementById('licenses-back-btn');
+    backBtn?.addEventListener('click', () => {
+      if (this.selectedPkg) {
+        this.selectedPkg = null;
+        this.render();
+        if (window.lucide) window.lucide.createIcons();
+      } else {
+        this.close();
+      }
+    });
+
+    const items = this.modalEl?.querySelectorAll('[data-license-idx]');
+    items?.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-license-idx'));
+        if (!Number.isNaN(idx) && OPEN_SOURCE_PACKAGES[idx]) {
+          this.selectedPkg = OPEN_SOURCE_PACKAGES[idx];
+          this.render();
+          if (window.lucide) window.lucide.createIcons();
+        }
+      });
+    });
+  }
+}
+
+const licensesModal = new LicensesModal();
+
+
   // --- js/components/aboutModal.js ---
 
 
@@ -2575,11 +2923,7 @@ class AboutModal {
     closeBtn?.addEventListener('click', () => this.close());
 
     openSourceBtn?.addEventListener('click', () => {
-      showDialogModal({
-        title: 'Licencias de Código Abierto',
-        body: 'Dolarfy hace uso de librerías de código abierto incluyendo Lucide Icons, ApexCharts, TailwindCSS y bibliotecas de utilidades bajo licencia MIT.',
-        icon: 'file-text'
-      });
+      licensesModal.open();
     });
   }
 }
@@ -2668,15 +3012,21 @@ class DashboardView {
     let bannerSub = '';
 
     if (isManana) {
-      bannerText = (mainVal !== null && mainVal !== undefined)
+      bannerText = (mainVal !== null && mainVal !== undefined && mainVal > 0)
         ? `${this.cleanText(mainRate.name)} (${nextDayLabel}): ${formatCurrency(mainVal, mainRate.currency, 2)}`
-        : `${nextDayLabel}: Bs. — — —`;
+        : `${nextDayLabel}: --:--`;
       bannerSub = `Cotización oficial del Banco Central de Venezuela publicada para ${nextDayLabel}.`;
     } else {
-      bannerText = (mainVal !== null && mainVal !== undefined) ? `${this.cleanText(mainRate.name)}: ${formatCurrency(mainVal, mainRate.currency, 2)}` : `${mainRate.name}: Bs. — — —`;
-      bannerSub = mainVal
-        ? `Tasas de referencia en vivo actualizadas desde bcv.org.ve.`
-        : 'Cargando tasas en vivo...';
+      const hasMain = mainVal !== null && mainVal !== undefined && mainVal > 0;
+      const isOffline = rates?._meta?.networkStatus === 'offline';
+      bannerText = hasMain
+        ? `${this.cleanText(mainRate.name)}: ${formatCurrency(mainVal, mainRate.currency, 2)}`
+        : `${this.cleanText(mainRate.name)}: --:--`;
+      bannerSub = hasMain
+        ? `Tasas de referencia actualizadas desde bcv.org.ve.`
+        : (isOffline
+          ? 'Sin conexión. Conéctate para obtener la primera cotización.'
+          : 'Sincronizando tasas oficiales del BCV...');
 
       if (secondVal && mainVal && mainRate.currency === secondRate.currency) {
         const diff = Math.abs(secondVal - mainVal);
@@ -2794,14 +3144,18 @@ class DashboardView {
 
   renderRateCard(rate, rates) {
     if (!rate) return '';
-    const isPositive = rate.change >= 0;
-    const badgeBg = isPositive ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-red-500/10 text-red-400 border-red-500/20';
-    const trendIcon = isPositive ? 'trending-up' : 'trending-down';
+    const hasChange = typeof rate.change === 'number' && !isNaN(rate.change);
+    const isPositive = hasChange ? rate.change >= 0 : true;
+    const badgeBg = !hasChange
+      ? 'bg-white/5 text-gray-400 border-white/10'
+      : (isPositive ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20' : 'bg-red-500/10 text-red-400 border-red-500/20');
+    const trendIcon = !hasChange ? 'minus' : (isPositive ? 'trending-up' : 'trending-down');
+    const pctDisplay = hasChange ? formatPercentage(rate.change) : '--';
 
-    const isLoaded = rate.value !== null && rate.value !== undefined && !isNaN(rate.value);
+    const isLoaded = typeof rate.value === 'number' && !isNaN(rate.value) && rate.value > 0;
     const valueDisplay = isLoaded
       ? formatCurrency(rate.value, rate.currency, rate.value < 10 ? 4 : 2)
-      : `<span class="text-white/30 tracking-widest font-mono text-xl">— — —</span>`;
+      : `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
 
     return `
       <div id="card-${rate.id}" data-calc-rate="${rate.id}" data-calc-day="hoy" class="dash-rate-card glass-card-interactive rounded-2xl p-4 relative overflow-hidden transition-all duration-300 cursor-pointer" title="Toca para calcular con esta tasa">
@@ -2818,7 +3172,7 @@ class DashboardView {
           <div class="flex items-center space-x-1.5">
             <span id="badge-${rate.id}" class="inline-flex items-center space-x-1 text-xs font-semibold px-2.5 py-1 rounded-full border ${badgeBg}">
               <i data-lucide="${trendIcon}" class="w-3.5 h-3.5"></i>
-              <span>${formatPercentage(rate.change)}</span>
+              <span>${pctDisplay}</span>
             </span>
             <button type="button" data-copy-rate="${rate.id}" data-copy-day="hoy" title="Copiar tasa" class="dash-copy-rate-btn p-1.5 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-gray-400 hover:text-cyan-400 transition-all active:scale-95 cursor-pointer">
               <i data-lucide="copy" class="w-3.5 h-3.5"></i>
@@ -2827,12 +3181,9 @@ class DashboardView {
         </div>
 
         <div class="mt-4 flex justify-between items-end">
-          <div>
-            <p class="text-2xl font-extrabold text-white tracking-tight" id="val-${rate.id}">
-              ${valueDisplay}
-            </p>
-          </div>
-          <span id="src-${rate.id}" class="text-[10px] text-gray-500 font-medium">${this.getSourceLabel(rates)}</span>
+          <p class="text-2xl font-extrabold text-white tracking-tight" id="val-${rate.id}">
+            ${valueDisplay}
+          </p>
         </div>
       </div>
     `;
@@ -2844,9 +3195,9 @@ class DashboardView {
     // Manejo especial para USDT / Crypto (Mercado 24/7 en tiempo real)
     if (rate.id === 'paralelo' || rate.type === 'crypto') {
       const liveVal = rate.value;
-      const valueDisplay = liveVal !== null && liveVal !== undefined && !isNaN(liveVal)
+      const valueDisplay = typeof liveVal === 'number' && !isNaN(liveVal) && liveVal > 0
         ? formatCurrency(liveVal, rate.currency, 2)
-        : `<span class="text-white/30 tracking-widest font-mono text-xl">— — —</span>`;
+        : `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
 
       return `
         <div id="card-next-${rate.id}" data-calc-rate="${rate.id}" data-calc-day="hoy" class="dash-rate-card glass-card-interactive rounded-2xl p-4 relative overflow-hidden transition-all duration-300 border-yellow-500/30 cursor-pointer" title="Toca para calcular con esta tasa">
@@ -2896,7 +3247,7 @@ class DashboardView {
 
     const valueDisplay = val !== null && val !== undefined && !isNaN(val)
       ? formatCurrency(val, rate.currency, val < 10 ? 4 : 2)
-      : `<span class="text-white/30 tracking-widest font-mono text-xl">— — —</span>`;
+      : `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
 
     const badgeTag = hasOfficialNextDay
       ? '<span class="text-[10px] bg-emerald-500/20 text-emerald-300 font-semibold px-2 py-0.5 rounded-full flex items-center gap-1"><i data-lucide="check-circle" class="w-3 h-3 text-emerald-400"></i> Oficial BCV</span>'
@@ -3041,47 +3392,41 @@ class DashboardView {
 
       const valEl = document.getElementById(`val-${key}`);
       if (valEl) {
-        const val = typeof display.value === 'number' && !isNaN(display.value) ? display.value : null;
-        const text = val !== null && val > 0
+        const val = typeof display.value === 'number' && !isNaN(display.value) && display.value > 0 ? display.value : null;
+        const text = val !== null
           ? formatCurrency(val, r.currency, val < 10 ? 4 : 2)
-          : '— — —';
+          : '--:--';
         if (valEl.dataset.last !== text) {
           valEl.dataset.last = text;
-          valEl.textContent = text;
+          if (val !== null) {
+            valEl.textContent = text;
+          } else {
+            valEl.innerHTML = `<span class="text-white/40 tracking-widest font-mono text-xl">--:--</span>`;
+          }
         }
       }
 
       const badgeEl = document.getElementById(isManana ? `badge-next-${key}` : `badge-${key}`);
       if (badgeEl) {
-        const change = typeof display.change === 'number' ? display.change : 0;
-        const isPositive = change >= 0;
-        const pctText = formatPercentage(change);
+        const hasChange = typeof display.change === 'number' && !isNaN(display.change);
+        const isPositive = hasChange ? display.change >= 0 : true;
+        const pctText = hasChange ? formatPercentage(display.change) : '--';
         const txtEl = badgeEl.querySelector('span');
         if (txtEl && txtEl.textContent !== pctText) txtEl.textContent = pctText;
 
         const iconEl = badgeEl.querySelector('i');
-        const nextIcon = isPositive ? 'trending-up' : 'trending-down';
+        const nextIcon = !hasChange ? 'minus' : (isPositive ? 'trending-up' : 'trending-down');
         if (iconEl && iconEl.getAttribute('data-lucide') !== nextIcon) {
           iconEl.setAttribute('data-lucide', nextIcon);
           iconsChanged = true;
         }
 
-        const targetClass = isPositive ? 'bg-emerald-500/10' : 'bg-red-500/10';
-        if (badgeEl.className.includes('bg-emerald-500/10') !== isPositive ||
-            badgeEl.className.includes('bg-red-500/10') !== !isPositive) {
-          badgeEl.className = badgeEl.className
-            .replace(/bg-(?:emerald|red)-500\/10\s+text-(?:emerald|red)-400\s+border-(?:emerald|red)-500\/20/,
-              `${targetClass} text-${isPositive ? 'emerald' : 'red'}-400 border-${isPositive ? 'emerald' : 'red'}-500/20`);
-        }
-      }
-
-      const srcEl = document.getElementById(`src-${key}`);
-      if (srcEl) {
-        const label = this.getSourceLabel(rates);
-        if (srcEl.dataset.src !== label) {
-          srcEl.dataset.src = label;
-          srcEl.innerHTML = label;
-        }
+        const nextBadgeClasses = !hasChange
+          ? 'bg-white/5 text-gray-400 border-white/10'
+          : (isPositive
+            ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+            : 'bg-red-500/10 text-red-400 border-red-500/20');
+        badgeEl.className = `inline-flex items-center space-x-1 text-xs font-semibold px-2.5 py-1 rounded-full border ${nextBadgeClasses}`;
       }
 
       if (isManana && !isCrypto && r.nextDay && r.nextDay.published) {
@@ -3203,15 +3548,15 @@ class CalculatorView {
   }
 
   getEffectiveRate(rateObj) {
-    if (!rateObj) return 1;
+    if (!rateObj) return null;
     // Usar tasa del día siguiente si está publicada; si no, usar la tasa de hoy como referencia
     if (this.selectedDay === 'prediccion') {
-      if (rateObj.nextDay && rateObj.nextDay.published && rateObj.nextDay.value) {
+      if (rateObj.nextDay && rateObj.nextDay.published && typeof rateObj.nextDay.value === 'number' && rateObj.nextDay.value > 0) {
         return rateObj.nextDay.value;
       }
-      return rateObj.value || 1;
+      return (typeof rateObj.value === 'number' && rateObj.value > 0) ? rateObj.value : null;
     }
-    return rateObj.value || 1;
+    return (typeof rateObj.value === 'number' && rateObj.value > 0) ? rateObj.value : null;
   }
 
   getCurrencySymbol(code) {
@@ -3311,7 +3656,7 @@ class CalculatorView {
 
           <!-- Selector Hoy / Predicción -->
           <div class="flex items-center justify-between">
-            <span class="text-[10px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1.5">Calcular con tasa de: ${this.getSourceLabel(rates)}</span>
+            <span class="text-[10px] text-gray-500 font-semibold uppercase tracking-wider flex items-center gap-1.5">Calcular con tasa de:</span>
             <div class="bg-[#131924] border border-white/10 p-0.5 rounded-xl flex items-center space-x-0.5 shadow-inner" id="calc-day-toggle">
               <button type="button" data-calcday="hoy" class="calc-day-btn px-3 py-1 rounded-lg text-xs font-bold transition-all cursor-pointer ${this.selectedDay === 'hoy' ? 'bg-cyan-500/20 text-emerald-400 border border-cyan-500/40 shadow-sm' : 'text-gray-400 hover:text-white'}">
                 Hoy
@@ -3339,7 +3684,7 @@ class CalculatorView {
                 ? `<i data-lucide="calendar-check" class="w-3 h-3 text-amber-400"></i><span class="text-amber-300">${nextDayLabel}:</span>`
                 : `<i data-lucide="sun" class="w-3 h-3 text-emerald-400"></i>`
               }
-              ${activeRate.toFixed(activeRate < 10 ? 4 : 2)}
+              ${typeof activeRate === 'number' && activeRate > 0 ? activeRate.toFixed(activeRate < 10 ? 4 : 2) : '--:--'}
             </span>
             <div class="flex items-center space-x-3 text-cyan-400">
               <button id="swap-currency-btn" type="button" title="Intercambiar divisas" class="hover:text-white transition-all cursor-pointer"><i data-lucide="arrow-up-down" class="w-4 h-4"></i></button>
@@ -3628,11 +3973,12 @@ class CalculatorView {
     const equalityEl = document.getElementById('calc-equality-display');
     if (!equalityEl) return;
     const resultText = equalityEl.textContent.trim();
-    if (resultText.includes('Indefinido') || this.expression === '0') return;
+    if (resultText.includes('Indefinido') || resultText.includes('--:--') || this.expression === '0') return;
 
     const rates = this.currentCountry.rates;
     const activeRateObj = rates[this.selectedRateId] || Object.values(rates)[0];
     const effectiveRate = this.getEffectiveRate(activeRateObj);
+    if (!effectiveRate || effectiveRate <= 0) return;
     const isPred = this.selectedDay === 'prediccion' && this.hasNextDayRate(rates);
     const rateLabel = activeRateObj
       ? (isPred ? `${activeRateObj.name} (${this.getNextDayLabel(rates)})` : activeRateObj.name)
@@ -3776,6 +4122,17 @@ class CalculatorView {
       numericAmount = parseFloat(this.expression.replace(/,/g, '.')) || 0;
     }
 
+    const equalityEl = document.getElementById('calc-equality-display');
+    if (!activeRate || activeRate <= 0) {
+      if (equalityEl) {
+        const fromSym = this.getCurrencySymbol(this.fromCurrency);
+        const toSym = this.getCurrencySymbol(this.toCurrency);
+        const fromFormatted = numericAmount.toLocaleString('es-VE', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        equalityEl.textContent = `${fromSym} ${fromFormatted} = --:-- ${toSym}`;
+      }
+      return;
+    }
+
     let finalResult = 0;
     if (this.fromCurrency === baseCode && this.toCurrency === targetCode) {
       finalResult = numericAmount * activeRate;
@@ -3791,7 +4148,6 @@ class CalculatorView {
       }
     }
 
-    const equalityEl = document.getElementById('calc-equality-display');
     if (equalityEl) {
       const fromSym = this.getCurrencySymbol(this.fromCurrency);
       const toSym = this.getCurrencySymbol(this.toCurrency);
@@ -3839,9 +4195,10 @@ class CalculatorView {
 
     const pillEl = document.getElementById('rate-badge-pill');
     if (pillEl) {
+      const rateText = (typeof newRate === 'number' && newRate > 0) ? newRate.toFixed(newRate < 10 ? 4 : 2) : '--:--';
       pillEl.innerHTML = `${this.selectedDay === 'prediccion' && hasNextDay
         ? `<i data-lucide="calendar-check" class="w-3 h-3 text-amber-400"></i><span class="text-amber-300">${nextDayLabel}:</span>`
-        : `<i data-lucide="sun" class="w-3 h-3 text-emerald-400"></i>`} ${newRate.toFixed(newRate < 10 ? 4 : 2)}`;
+        : `<i data-lucide="sun" class="w-3 h-3 text-emerald-400"></i>`} ${rateText}`;
       if (window.lucide) window.lucide.createIcons();
     }
     this.calculate();
@@ -3992,13 +4349,14 @@ class AnalyticsView {
     // Brecha cambiaria real del mercado venezolano: Dólar Paralelo vs BCV Oficial
     const bcvRate = rates.bcv;
     const paraleloRate = rates.paralelo;
-    let gapPercent = 0;
-    let gapDiffBs = 0;
-    if (
+    const hasGapData = Boolean(
       bcvRate && paraleloRate &&
       typeof bcvRate.value === 'number' && typeof paraleloRate.value === 'number' &&
       bcvRate.value > 0 && paraleloRate.value > 0
-    ) {
+    );
+    let gapPercent = 0;
+    let gapDiffBs = 0;
+    if (hasGapData) {
       gapPercent = ((paraleloRate.value / bcvRate.value) - 1) * 100;
       gapDiffBs = paraleloRate.value - bcvRate.value;
     }
@@ -4013,7 +4371,6 @@ class AnalyticsView {
           <div>
             <h2 class="text-lg font-extrabold text-white leading-tight flex items-center gap-2">
               <span>Tendencias de Mercado</span>
-              <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse inline-block"></span>
             </h2>
             <p class="text-xs text-gray-400 mt-0.5">Histórico y variaciones oficiales · ${currentCountry.name}</p>
           </div>
@@ -4029,8 +4386,8 @@ class AnalyticsView {
           <!-- Brecha BCV vs Paralelo -->
           <div class="glass-card rounded-2xl p-3 text-center border border-white/10 hover:border-cyan-500/30 transition-all">
             <span class="text-[9px] font-bold text-gray-400 uppercase tracking-wider block">Brecha Oficial/P2P</span>
-            <p id="gap-value" class="text-lg font-black text-cyan-400 mt-0.5">${formatPercentage(gapPercent)}</p>
-            <span id="gap-diff-bs" class="text-[9px] text-gray-400 font-semibold block truncate">${gapDiffBs !== 0 ? `${gapDiffBs > 0 ? '+' : ''}${formatCurrency(gapDiffBs, currentCountry.currency.code, 2)}` : 'Diferencia BCV vs USDT'}</span>
+            <p id="gap-value" class="text-lg font-black text-cyan-400 mt-0.5">${hasGapData ? formatPercentage(gapPercent) : '--:--'}</p>
+            <span id="gap-diff-bs" class="text-[9px] text-gray-400 font-semibold block truncate">${hasGapData ? `${gapDiffBs > 0 ? '+' : ''}${formatCurrency(gapDiffBs, currentCountry.currency.code, 2)}` : 'Esperando datos'}</span>
           </div>
 
           <!-- Mínimo del Período -->
@@ -4328,6 +4685,7 @@ class AnalyticsView {
     const bcvRate = rates.bcv;
     const paraleloRate = rates.paralelo;
     const gapEl = document.getElementById('gap-value');
+    const diffEl = document.getElementById('gap-diff-bs');
     if (
       gapEl && bcvRate && paraleloRate &&
       typeof bcvRate.value === 'number' && typeof paraleloRate.value === 'number' &&
@@ -4336,13 +4694,15 @@ class AnalyticsView {
       const gap = ((paraleloRate.value / bcvRate.value) - 1) * 100;
       const text = formatPercentage(gap);
       if (gapEl.textContent !== text) gapEl.textContent = text;
-      const diffEl = document.getElementById('gap-diff-bs');
       if (diffEl) {
         const diffBs = paraleloRate.value - bcvRate.value;
         const currentCountry = mockEngine.getCurrentCountry();
         const diffText = `${diffBs > 0 ? '+' : ''}${formatCurrency(diffBs, currentCountry.currency.code, 2)}`;
         if (diffEl.textContent !== diffText) diffEl.textContent = diffText;
       }
+    } else if (gapEl) {
+      if (gapEl.textContent !== '--:--') gapEl.textContent = '--:--';
+      if (diffEl && diffEl.textContent !== 'Esperando datos') diffEl.textContent = 'Esperando datos';
     }
   }
 
@@ -4683,6 +5043,7 @@ class App {
     this.bindCountryButton();
     this.bindRefreshButton();
     this.updateHeaderBellUI();
+    this.updateConnectionBadge(mockEngine.getRates());
     this.navigateTo(this.activeTab);
 
     // Programar recordatorio diario de la tasa BCV (17:00 VET) si las alertas están activas
@@ -4690,6 +5051,9 @@ class App {
 
     // Suscribir a cambios globales en mockEngine
     mockEngine.subscribe((rates, updatedRateId, action) => {
+      if (action === 'rates_refreshed' || action === 'network_status') {
+        this.updateConnectionBadge(rates);
+      }
       if (action === 'rates_refreshed') {
         notificationService.checkDailyUpdate(mockEngine.getCurrentCountry(), rates);
       }
@@ -4710,6 +5074,7 @@ class App {
     // Manejador global para cerrar modales abiertos con tecla Escape o botón Atrás de Android
     window.__dolarfyCloseTopModal = () => {
       const containers = [
+        '#licenses-modal-container',
         '#country-modal-container',
         '#notification-modal-container',
         '#about-modal-container',
@@ -4766,8 +5131,15 @@ class App {
         if (icon) icon.classList.add('animate-spin');
         try {
           await mockEngine.syncRealRates(true);
-          showToast('Tasas actualizadas en tiempo real', 'Sincronizado', 'check-circle');
+          const rates = mockEngine.getRates();
+          this.updateConnectionBadge(rates);
+          if (rates?._meta?.networkStatus === 'offline') {
+            showToast('Sin conexión. Mostrando últimos datos guardados', 'Desconectado', 'wifi-off');
+          } else {
+            showToast('Tasas actualizadas en tiempo real', 'Sincronizado', 'check-circle');
+          }
         } catch (err) {
+          this.updateConnectionBadge(mockEngine.getRates());
           showToast('No se pudo conectar a los servidores en vivo', 'Error de Conexión', 'alert-circle');
         } finally {
           setTimeout(() => {
@@ -4783,6 +5155,33 @@ class App {
     const dotEl = document.getElementById('header-bell-dot');
     if (dotEl) {
       dotEl.style.display = isEnabled ? 'block' : 'none';
+    }
+  }
+
+  updateConnectionBadge(rates) {
+    const pill = document.getElementById('header-conn-status');
+    const dot = document.getElementById('header-conn-dot');
+    const text = document.getElementById('header-conn-text');
+    if (!pill || !dot || !text) return;
+
+    const isOfflineBrowser = typeof navigator !== 'undefined' && navigator.onLine === false;
+    const netStatus = isOfflineBrowser ? 'offline' : (rates?._meta?.networkStatus || 'connecting');
+
+    if (netStatus === 'online') {
+      pill.className = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25';
+      dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse';
+      text.className = 'text-[9px] font-bold text-emerald-400 leading-none';
+      text.textContent = 'En línea';
+    } else if (netStatus === 'offline') {
+      pill.className = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-red-500/10 border border-red-500/25';
+      dot.className = 'w-1.5 h-1.5 rounded-full bg-red-400';
+      text.className = 'text-[9px] font-bold text-red-400 leading-none';
+      text.textContent = 'Desconectado';
+    } else {
+      pill.className = 'inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-amber-500/10 border border-amber-500/25';
+      dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse';
+      text.className = 'text-[9px] font-bold text-amber-400 leading-none';
+      text.textContent = 'Conectando';
     }
   }
 
