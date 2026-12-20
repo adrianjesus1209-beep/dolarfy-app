@@ -71,9 +71,22 @@ export class AboutModal {
               <i data-lucide="shield-check" class="w-5 h-5 text-white shrink-0"></i>
               <div>
                 <span class="text-[11px] font-semibold text-gray-400 block">Política de privacidad</span>
-                <button id="about-privacy-btn" type="button" class="text-xs font-extrabold text-cyan-400 hover:underline mt-0.5 cursor-pointer">
-                  Ver
-                </button>
+                <a href="https://adrianjesus1209-beep.github.io/dolarfy-app/privacidad.html" target="_blank" rel="noopener noreferrer" class="text-xs font-extrabold text-cyan-400 hover:underline flex items-center gap-1 mt-0.5">
+                  <span>Ver</span>
+                  <i data-lucide="external-link" class="w-3 h-3"></i>
+                </a>
+              </div>
+            </div>
+
+            <!-- Condiciones de servicio -->
+            <div class="flex items-center space-x-3 border-b border-white/5 pb-3">
+              <i data-lucide="gavel" class="w-5 h-5 text-white shrink-0"></i>
+              <div>
+                <span class="text-[11px] font-semibold text-gray-400 block">Condiciones de servicio</span>
+                <a href="https://adrianjesus1209-beep.github.io/dolarfy-app/condiciones.html" target="_blank" rel="noopener noreferrer" class="text-xs font-extrabold text-cyan-400 hover:underline flex items-center gap-1 mt-0.5">
+                  <span>Ver</span>
+                  <i data-lucide="external-link" class="w-3 h-3"></i>
+                </a>
               </div>
             </div>
 
@@ -113,7 +126,6 @@ export class AboutModal {
   attachEvents() {
     const backdrop = document.getElementById('about-modal-backdrop');
     const closeBtn = document.getElementById('close-about-modal-btn');
-    const privacyBtn = document.getElementById('about-privacy-btn');
     const openSourceBtn = document.getElementById('about-open-source-btn');
 
     backdrop?.addEventListener('click', (e) => {
@@ -121,14 +133,6 @@ export class AboutModal {
     });
 
     closeBtn?.addEventListener('click', () => this.close());
-
-    privacyBtn?.addEventListener('click', () => {
-      showDialogModal({
-        title: 'Política de Privacidad',
-        body: 'Dolarfy no recopila, vende ni comparte datos personales de sus usuarios. Toda la configuración e historial se almacenan de forma totalmente local y privada en tu dispositivo.',
-        icon: 'shield-check'
-      });
-    });
 
     openSourceBtn?.addEventListener('click', () => {
       showDialogModal({

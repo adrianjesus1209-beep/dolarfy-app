@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Política de Privacidad — Dolarfy</title>
+  <link rel="icon" type="image/webp" href="assets/img/logo-sin-fondo.webp">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0f19;
+      --card: #111622;
+      --border: rgba(255, 255, 255, 0.08);
+      --accent: #22d3ee;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: radial-gradient(circle at top right, rgba(34, 211, 238, 0.08), transparent 45%), var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+      padding: 24px 16px 48px;
+      min-height: 100vh;
+    }
+    .container {
+      max-width: 720px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 28px 24px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding-bottom: 20px;
+      margin-bottom: 24px;
+      border-bottom: 1px solid var(--border);
+    }
+    header img {
+      width: 44px;
+      height: 44px;
+      object-fit: contain;
+    }
+    h1 {
+      font-size: 1.35rem;
+      font-weight: 800;
+      color: #ffffff;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+    h2 {
+      font-size: 1rem;
+      font-weight: 700;
+      color: #ffffff;
+      margin: 22px 0 8px;
+    }
+    p, li {
+      font-size: 0.92rem;
+      color: var(--text);
+      margin-bottom: 10px;
+    }
+    ul {
+      padding-left: 20px;
+      margin-bottom: 12px;
+    }
+    li { margin-bottom: 6px; }
+    a {
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+    }
+    a:hover { text-decoration: underline; }
+    .notice {
+      background: rgba(0, 0, 0, 0.35);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 14px 16px;
+      margin-top: 20px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    footer {
+      margin-top: 26px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <header>
+      <img src="assets/img/logo-sin-fondo.webp" alt="Logo de Dolarfy">
+      <div>
+        <h1>Política de Privacidad</h1>
+        <p class="subtitle">Dolarfy Mobile &amp; Web &bull; Última actualización: diciembre de 2026</p>
+      </div>
+    </header>
+
+    <p>
+      En <strong>Dolarfy</strong> (desarrollada por <strong>Adrian Bello</strong>) respetamos tu privacidad.
+      Esta Política de Privacidad explica de forma transparente qué información se utiliza cuando usas nuestra aplicación móvil y versión web.
+    </p>
+
+    <h2>1. Datos personales que NO recopilamos</h2>
+    <p>
+      Dolarfy <strong>no requiere registro ni inicio de sesión</strong>. No recopilamos, almacenamos en servidores propios, vendemos ni compartimos datos personales identificables como tu nombre, número de teléfono, ubicación precisa o información financiera.
+    </p>
+
+    <h2>2. Almacenamiento local en tu dispositivo</h2>
+    <p>
+      Tus preferencias de uso (tema oscuro o claro, configuración de tasa del día siguiente, país seleccionado) y tu historial de cálculos se guardan únicamente de forma local en tu dispositivo mediante el almacenamiento del navegador/aplicación (<code>localStorage</code>). Puedes borrar estos datos en cualquier momento limpiando los datos de la aplicación o desinstalándola.
+    </p>
+
+    <h2>3. Notificaciones Push (Firebase Cloud Messaging)</h2>
+    <p>
+      Si decides activar las notificaciones para recibir alertas cuando se publique una nueva tasa oficial del BCV, la aplicación utiliza <strong>Firebase Cloud Messaging (FCM)</strong>, un servicio de Google LLC.
+    </p>
+    <ul>
+      <li>Para entregar estas alertas, FCM genera un identificador o token técnico anónimo asociado a la instalación de la aplicación en tu dispositivo.</li>
+      <li>Este token se usa exclusivamente para enviarte notificaciones de actualización de tasas y no se utiliza para rastrearte ni para publicidad.</li>
+      <li>Puedes desactivar las notificaciones en cualquier momento desde la pestaña <strong>Ajustes</strong> de la app o desde los ajustes de tu dispositivo Android.</li>
+    </ul>
+
+    <h2>4. Consultas de red y fuentes de datos</h2>
+    <p>
+      Para mostrar cotizaciones actualizadas, la aplicación realiza solicitudes HTTP a APIs de tasas de cambio que consultan información pública del Banco Central de Venezuela (BCV) y referencias de mercado. Estas consultas no envían información personal del usuario.
+    </p>
+
+    <h2>5. Privacidad de menores</h2>
+    <p>
+      Dolarfy es una calculadora informativa de divisas apta para todo público y no recopila conscientemente información personal de menores de edad.
+    </p>
+
+    <h2>6. Cambios en esta política</h2>
+    <p>
+      Podemos actualizar esta Política de Privacidad ocasionalmente si incorporamos nuevas funciones. Cualquier modificación se publicará en esta misma página con la fecha de actualización correspondiente.
+    </p>
+
+    <div class="notice">
+      <strong>Contacto:</strong> Si tienes preguntas sobre esta Política de Privacidad o sobre el funcionamiento de la aplicación, puedes escribirnos a
+      <a href="mailto:adrianjesus1209@gmail.com">adrianjesus1209@gmail.com</a>.
+    </div>
+
+    <footer>
+      <span>&copy; 2026 Dolarfy &bull; Adrian Bello</span>
+      <a href="condiciones.html">Ver Condiciones de Servicio &rarr;</a>
+    </footer>
+  </main>
+</body>
+</html>
