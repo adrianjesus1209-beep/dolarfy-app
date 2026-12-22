@@ -105,6 +105,7 @@ class ApiService {
     this._lastNetworkStatus = (typeof navigator !== 'undefined' && navigator.onLine === false) ? 'offline' : 'connecting';
     this._sourceState = {};
     this._hasPhpProxy = null;                           // null: no probado, true/false: verificado
+    this.onAsyncUpdate = null;
   }
 
   _fetch(url, options = {}) {
@@ -202,8 +203,26 @@ class ApiService {
     const nativeData = this._readNativePayloadOnly();
     if (!nativeData) return null;
 
-    const baseRates = country?.rates ? JSON.parse(JSON.stringify(country.rates)) : null;
+    const seed = this._lastRates || country?.rates;
+    const baseRates = seed ? JSON.parse(JSON.stringify(seed)) : null;
     if (!baseRates) return null;
+
+    // Preservar valores ya presentes en country.rates si _lastRates aún no los tenía
+    if (country?.rates) {
+      ['bcv', 'paralelo', 'euro'].forEach(k => {
+        const cr = country.rates[k];
+        const br = baseRates[k];
+        if (cr && br) {
+          if ((!br.value || br.value <= 0) && typeof cr.value === 'number' && cr.value > 0) {
+            br.value = cr.value;
+            br.change = cr.change;
+          }
+          if (!br.nextDay && cr.nextDay && cr.nextDay.published && cr.nextDay.value > 0) {
+            br.nextDay = JSON.parse(JSON.stringify(cr.nextDay));
+          }
+        }
+      });
+    }
 
     const todayIso = this.getTodayIsoVet();
     let applied = false;
@@ -216,6 +235,9 @@ class ApiService {
     if (nativeData.binance && nativeData.binance.status === 'ok' && Array.isArray(nativeData.binance.prices) && nativeData.binance.prices.length > 0) {
       const topPrices = nativeData.binance.prices.slice(0, Math.min(3, nativeData.binance.prices.length));
       baseRates.paralelo.value = parseFloat((topPrices.reduce((a, b) => a + b, 0) / topPrices.length).toFixed(2));
+      if (baseRates.paralelo.change === null || baseRates.paralelo.change === undefined) {
+        baseRates.paralelo.change = 0;
+      }
       applied = true;
     }
 
@@ -231,8 +253,12 @@ class ApiService {
     this._lastFetchedAt = ts;
 
     const isOffline = typeof navigator !== 'undefined' && navigator.onLine === false;
-    const netStatus = isOffline ? 'offline' : (this._lastNetworkStatus || 'connecting');
-    return this._decorate(baseRates, nativeData.bcv?.fromFcm ? 'cache' : 'cache', {
+    const isRecentLive = !isOffline && (Date.now() - ts) < 2 * 60 * 1000 && !nativeData.bcv?.fromFcm;
+    if (isRecentLive) {
+      this._lastNetworkStatus = 'online';
+    }
+    const netStatus = isOffline ? 'offline' : (isRecentLive ? 'online' : (this._lastNetworkStatus || 'connecting'));
+    return this._decorate(baseRates, isRecentLive ? 'live' : 'cache', {
       cachedAt: ts,
       fetchedAt: ts,
       fromFcm: Boolean(nativeData.bcv?.fromFcm),
@@ -482,20 +508,17 @@ class ApiService {
 
     if (!force) {
       const nativeCached = this._readNativePayloadOnly();
-      const cached = this.getCache(cacheKey);
+      const cached = this.getCache(cacheKey) || this.getCacheStale(cacheKey);
       if (cached) {
         if (nativeCached && typeof nativeCached.timestamp === 'number' && nativeCached.timestamp > (cached._meta?.cachedAt || 0)) {
           const hydrated = this.hydrateFromNativeSync(country);
           if (hydrated) return hydrated;
         }
-        // Lanzar refresco silencioso en segundo plano para actualizar estado En línea / Desconectado y tasas frescas
-        this.fetchFreshRates(country, cacheKey, false).catch(() => {});
         return cached;
       }
 
       const hydrated = this.hydrateFromNativeSync(country);
       if (hydrated) {
-        this.fetchFreshRates(country, cacheKey, false).catch(() => {});
         return hydrated;
       }
     }
@@ -556,15 +579,16 @@ class ApiService {
       }
     });
 
-    const nativeData = this._fetchFromAndroidNative(force);
+    const isNativeApp = Boolean(typeof window !== 'undefined' && window.DolarfyNative);
+    const initialNativeData = this._fetchFromAndroidNative(force);
 
     if (isBrowserOffline) {
-      if (nativeData?.bcv?.status === 'ok' && nativeData.bcv.usd > 0) {
-        this.processBcvRates(rates, nativeData.bcv, this.getTodayIsoVet());
+      if (initialNativeData?.bcv?.status === 'ok' && initialNativeData.bcv.usd > 0) {
+        this.processBcvRates(rates, initialNativeData.bcv, this.getTodayIsoVet());
         fetched.nativeBcv = true;
       }
-      if (nativeData?.binance?.status === 'ok' && Array.isArray(nativeData.binance.prices) && nativeData.binance.prices.length > 0) {
-        const topPrices = nativeData.binance.prices.slice(0, Math.min(3, nativeData.binance.prices.length));
+      if (initialNativeData?.binance?.status === 'ok' && Array.isArray(initialNativeData.binance.prices) && initialNativeData.binance.prices.length > 0) {
+        const topPrices = initialNativeData.binance.prices.slice(0, Math.min(3, initialNativeData.binance.prices.length));
         rates.paralelo.value = parseFloat((topPrices.reduce((a, b) => a + b, 0) / topPrices.length).toFixed(2));
         fetched.nativeBinance = true;
       }
@@ -582,20 +606,48 @@ class ApiService {
       });
     }
 
-    // Ejecución paralela de alta velocidad incluyendo scraping directo BCV en vivo
-    const [proxyData, bcvDirectRes, binanceRes, dolarApiRes, histRes] = await Promise.allSettled([
-      this._fetchFromPhpProxy(force),
-      this._fetchBcvDirectWeb(force),
-      this._fetchBinanceDirect(force),
+    // En la APK, el puente nativo Java ya consulta directo bcv.org.ve y Binance P2P sin CORS ni demora de Jina (6.5s).
+    // En la Web, lanzamos el lector directo Jina en segundo plano sin bloquear la respuesta rápida (~150-300ms) de DolarApi + Históricos.
+    if (!isNativeApp) {
+      this._fetchBcvDirectWeb(force).then((res) => {
+        if (res && res.status === 'ok' && res.bcv?.usd > 0) {
+          this._applyAsyncWebBcv(country, cacheKey, res.bcv);
+        }
+      }).catch(() => {});
+    }
+
+    const [proxyData, binanceRes, dolarApiRes, histRes] = await Promise.allSettled([
+      isNativeApp ? Promise.resolve(null) : this._fetchFromPhpProxy(force),
+      isNativeApp ? Promise.resolve({ status: 'skip', prices: [] }) : this._fetchBinanceDirect(force),
       this._fetchDolarApi(force),
       this._fetchDolarApiHistorics(force)
     ]);
 
     const todayIso = this.getTodayIsoVet();
 
+    // Re-leer estado nativo y snapshot en memoria DESPUÉS del await para jamás sobrescribir un nextDay hidratado durante el vuelo
+    const nativeData = this._readNativePayloadOnly() || initialNativeData;
+    const liveSnapshot = this._lastRates || country.rates;
+    if (liveSnapshot) {
+      ['bcv', 'paralelo', 'euro'].forEach(k => {
+        const snap = liveSnapshot[k];
+        const target = rates[k];
+        if (snap && target) {
+          if ((!target.value || target.value <= 0) && typeof snap.value === 'number' && snap.value > 0) {
+            target.value = snap.value;
+            if (target.change === null || target.change === undefined) target.change = snap.change;
+          }
+          if (!target.nextDay && snap.nextDay && snap.nextDay.published && snap.nextDay.value > 0) {
+            if (!snap.nextDay._iso || String(snap.nextDay._iso) > todayIso) {
+              target.nextDay = JSON.parse(JSON.stringify(snap.nextDay));
+            }
+          }
+        }
+      });
+    }
+
     // Detectar si las fuentes omitieron petición por TTL activo
-    if (bcvDirectRes.status === 'fulfilled' && bcvDirectRes.value.status === 'skip') anySkipped = true;
-    if (binanceRes.status === 'fulfilled' && binanceRes.value.status === 'skip') anySkipped = true;
+    if (!isNativeApp && binanceRes.status === 'fulfilled' && binanceRes.value.status === 'skip') anySkipped = true;
     if (dolarApiRes.status === 'fulfilled' && dolarApiRes.value.status === 'skip') anySkipped = true;
     if (histRes.status === 'fulfilled' && histRes.value.status === 'skip') anySkipped = true;
 
@@ -684,10 +736,6 @@ class ApiService {
     }
     if (proxyData.status === 'fulfilled' && proxyData.value?.bcv?.status === 'ok' && proxyData.value.bcv.usd > 0) {
       bcvCandidates.push({ data: proxyData.value.bcv, flag: 'phpBcv' });
-      anyRemoteSuccess = true;
-    }
-    if (bcvDirectRes.status === 'fulfilled' && bcvDirectRes.value?.status === 'ok' && bcvDirectRes.value.bcv?.usd > 0) {
-      bcvCandidates.push({ data: bcvDirectRes.value.bcv, flag: 'webBcvDirect' });
       anyRemoteSuccess = true;
     }
 
@@ -791,10 +839,66 @@ class ApiService {
     });
   }
 
+  _applyAsyncWebBcv(country, cacheKey, bcvData) {
+    try {
+      if (!bcvData || !bcvData.usd || bcvData.usd <= 0) return;
+      const todayIso = this.getTodayIsoVet();
+      const base = this._lastRates || country?.rates;
+      if (!base) return;
+
+      const curNextIso = base.bcv?.nextDay?._iso || '';
+      const curHoyIso = base.bcv?._iso || '';
+      const incomingIso = String(bcvData.isoDate || '');
+      const currentMaxIso = curNextIso > curHoyIso ? curNextIso : curHoyIso;
+
+      // Solo aplicar si aporta una Fecha Valor más nueva o si aún no había tasa BCV cargada
+      if (currentMaxIso && incomingIso && incomingIso <= currentMaxIso && base.bcv?.value > 0) {
+        return;
+      }
+
+      const clone = JSON.parse(JSON.stringify(base));
+      delete clone._meta;
+      this.processBcvRates(clone, bcvData, todayIso);
+      if (!this.hasValidRateValue(clone)) return;
+
+      this._lastRates = JSON.parse(JSON.stringify(clone));
+      this._lastFetchedAt = Date.now();
+      this._lastNetworkStatus = 'online';
+      this.setCache(cacheKey, clone);
+
+      if (typeof this.onAsyncUpdate === 'function') {
+        const decorated = this._decorate(JSON.parse(JSON.stringify(clone)), 'live', {
+          sources: { webBcvDirect: true },
+          networkStatus: 'online',
+          fetchedAt: this._lastFetchedAt
+        });
+        this.onAsyncUpdate(decorated);
+      }
+    } catch (e) {}
+  }
+
   processBcvRates(rates, bcvData, todayIso = null) {
     if (!bcvData || typeof bcvData.usd !== 'number' || isNaN(bcvData.usd) || bcvData.usd <= 0) return;
 
     const today = todayIso || this.getTodayIsoVet();
+    // Si el puente nativo adjuntó además la tasa vigente de Hoy desde el histórico en paralelo, hidratarla si falta
+    if (typeof bcvData.hoyUsd === 'number' && !isNaN(bcvData.hoyUsd) && bcvData.hoyUsd > 0) {
+      if (!rates.bcv.value || rates.bcv.value <= 0) {
+        rates.bcv.value = parseFloat(bcvData.hoyUsd.toFixed(2));
+        rates.bcv._iso = bcvData.hoyIso || today;
+        rates.bcv.effectiveDate = isoToShortDate(rates.bcv._iso);
+        if (rates.bcv.change === null || rates.bcv.change === undefined) rates.bcv.change = 0;
+      }
+    }
+    if (rates.euro && typeof bcvData.hoyEur === 'number' && !isNaN(bcvData.hoyEur) && bcvData.hoyEur > 0) {
+      if (!rates.euro.value || rates.euro.value <= 0) {
+        rates.euro.value = parseFloat(bcvData.hoyEur.toFixed(2));
+        rates.euro._iso = bcvData.hoyIso || today;
+        rates.euro.effectiveDate = isoToShortDate(rates.euro._iso);
+        if (rates.euro.change === null || rates.euro.change === undefined) rates.euro.change = 0;
+      }
+    }
+
     const bcvUsd = parseFloat(bcvData.usd.toFixed(2));
     const bcvEur = bcvData.eur ? parseFloat(bcvData.eur.toFixed(2)) : null;
     const rawFecha = (bcvData.fecha || '').toLowerCase();
@@ -860,7 +964,10 @@ class ApiService {
   hasValidRateValue(data) {
     if (!data || typeof data !== 'object') return false;
     return Object.values(data).some(r =>
-      r && typeof r === 'object' && typeof r.value === 'number' && !isNaN(r.value) && r.value > 0
+      r && typeof r === 'object' && (
+        (typeof r.value === 'number' && !isNaN(r.value) && r.value > 0) ||
+        (r.nextDay && r.nextDay.published && typeof r.nextDay.value === 'number' && !isNaN(r.nextDay.value) && r.nextDay.value > 0)
+      )
     );
   }
 

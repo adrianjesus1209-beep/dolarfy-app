@@ -16,21 +16,42 @@ class RatesEngine {
     this._timer = null;
     this._hydrateCacheSync();
     this._bindNativeBridge();
+    this._bindAsyncApiUpdates();
     this._bindNetworkEvents();
     this.syncRealRates(false);
     this._startPolling();
+  }
+
+  _bindAsyncApiUpdates() {
+    apiService.onAsyncUpdate = (updatedRates) => {
+      if (!updatedRates) return;
+      const current = this.getCurrentCountry();
+      const changed = this.hasRatesChanged(current.rates, updatedRates);
+      current.rates = updatedRates;
+      if (changed) {
+        this._notify(null, 'rates_refreshed');
+      }
+    };
   }
 
   _bindNativeBridge() {
     if (typeof window !== 'undefined') {
       window.__onDolarfyNativeSync = () => {
         const current = this.getCurrentCountry();
+        const oldRates = JSON.parse(JSON.stringify(current.rates));
         const hydrated = apiService.hydrateFromNativeSync(current);
         if (hydrated) {
+          const changed = this.hasRatesChanged(oldRates, hydrated);
           current.rates = hydrated;
-          this._notify(null, 'rates_refreshed');
+          if (changed) {
+            this._notify(null, 'rates_refreshed');
+          }
         }
-        this.syncRealRates(false);
+        // Si tras hidratar desde el puente nativo aún falta alguna tasa de Hoy o USDT, forzar complemento rápido
+        const needsComplement = !current.rates?.bcv?.value || !current.rates?.euro?.value || !current.rates?.paralelo?.value;
+        if (needsComplement) {
+          this.syncRealRates(true);
+        }
       };
     }
   }
@@ -78,8 +99,10 @@ class RatesEngine {
           const parsed = JSON.parse(raw);
           const data = parsed.data || parsed;
           const hasValidRates = data && typeof data === 'object' &&
-            Object.values(data).some(r => r && typeof r === 'object' &&
-              typeof r.value === 'number' && !isNaN(r.value) && r.value > 0);
+            Object.values(data).some(r => r && typeof r === 'object' && (
+              (typeof r.value === 'number' && !isNaN(r.value) && r.value > 0) ||
+              (r.nextDay && r.nextDay.published && typeof r.nextDay.value === 'number' && !isNaN(r.nextDay.value) && r.nextDay.value > 0)
+            ));
 
           if (hasValidRates) {
             cachedTs = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
@@ -160,11 +183,9 @@ class RatesEngine {
     try {
       const oldRates = JSON.parse(JSON.stringify(current.rates));
       const cacheKey = `${RATES_CACHE_KEY_PREFIX}_${current.id}`;
-      // Si ya tenemos caché inicial en memoria, ir directo a fetchFreshRates en silencio (respetando TTL de cada fuente)
-      // para garantizar actualización de estado En línea/Desconectado sin bloquear el render.
-      const rates = (force || apiService.hasValidRateValue(current.rates))
-        ? await apiService.fetchFreshRates(current, cacheKey, force)
-        : await apiService.fetchRatesForCountry(current, false);
+      // _hydrateCacheSync ya cargó localStorage/DolarfyNative en 0 ms al arrancar;
+      // aquí siempre consultamos fetchFreshRates para traer Hoy + Día Siguiente al instante sin promesas huérfanas.
+      const rates = await apiService.fetchFreshRates(current, cacheKey, force);
       if (rates) {
         const netChanged = (oldRates._meta?.networkStatus || '') !== (rates._meta?.networkStatus || '');
         const changed = this.hasRatesChanged(oldRates, rates);

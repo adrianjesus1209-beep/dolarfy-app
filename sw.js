@@ -1,5 +1,5 @@
 /* Service Worker Dolarfy - Cache en runtime (network-first con timeout y offline fallback) */
-const VERSION = 'dolarfy-sw-v2.1.18';
+const VERSION = 'dolarfy-sw-v2.1.19';
 const CACHE_NAME = VERSION;
 const NETWORK_TIMEOUT_MS = 3000;
 

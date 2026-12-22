@@ -377,8 +377,54 @@ public class BcvNativeHelper {
     public static JSONObject syncLiveAll(Context context, boolean allowNotify) {
         JSONObject result = new JSONObject();
         try {
-            JSONObject bcv = fetchBcvDirect();
-            JSONObject binance = fetchBinanceDirect();
+            final JSONObject[] bcvRef = new JSONObject[1];
+            final JSONObject[] binanceRef = new JSONObject[1];
+
+            Thread tBcv = new Thread(() -> {
+                try { bcvRef[0] = fetchBcvDirect(); } catch (Exception ignored) {}
+            });
+            Thread tBinance = new Thread(() -> {
+                try { binanceRef[0] = fetchBinanceDirect(); } catch (Exception ignored) {}
+            });
+
+            tBcv.start();
+            tBinance.start();
+            try { tBcv.join(11000); } catch (InterruptedException ignored) {}
+            try { tBinance.join(7000); } catch (InterruptedException ignored) {}
+
+            JSONObject bcv = bcvRef[0] != null ? bcvRef[0] : new JSONObject().put("status", "fail");
+            JSONObject binance = binanceRef[0] != null ? binanceRef[0] : new JSONObject().put("status", "fail");
+
+            // Preservar datos previos válidos en caché si alguna de las dos fuentes falló temporalmente o evitar retroceso de Fecha Valor
+            String existingRaw = context != null ? getCachedPayload(context) : memoryPayload;
+            if (existingRaw != null && !existingRaw.isEmpty()) {
+                try {
+                    JSONObject prev = new JSONObject(existingRaw);
+                    JSONObject prevBcv = prev.optJSONObject("bcv");
+                    JSONObject prevBin = prev.optJSONObject("binance");
+
+                    if (prevBcv != null && "ok".equals(prevBcv.optString("status"))) {
+                        if (!"ok".equals(bcv.optString("status"))) {
+                            bcv = prevBcv;
+                        } else {
+                            String prevIso = prevBcv.optString("isoDate", "");
+                            String newIso = bcv.optString("isoDate", "");
+                            if (!prevIso.isEmpty() && !newIso.isEmpty() && newIso.compareTo(prevIso) < 0) {
+                                // Conservar la Fecha Valor más reciente (ej. FCM/BCV de mañana), pero copiar hoyUsd/hoyEur si llegaron
+                                double hoyUsd = bcv.optDouble("hoyUsd", bcv.optDouble("usd", 0));
+                                double hoyEur = bcv.optDouble("hoyEur", bcv.optDouble("eur", 0));
+                                bcv = prevBcv;
+                                if (hoyUsd > 0) bcv.put("hoyUsd", hoyUsd);
+                                if (hoyEur > 0) bcv.put("hoyEur", hoyEur);
+                            }
+                        }
+                    }
+                    if (!"ok".equals(binance.optString("status")) && prevBin != null && "ok".equals(prevBin.optString("status"))) {
+                        binance = prevBin;
+                    }
+                } catch (Exception ignored) {}
+            }
+
             result.put("bcv", bcv);
             result.put("binance", binance);
             result.put("timestamp", System.currentTimeMillis());
@@ -520,19 +566,14 @@ public class BcvNativeHelper {
         return candIso.compareTo(bestIso) > 0;
     }
 
-    public static JSONObject fetchBcvDirect() {
-        String todayIso = getTodayVenezuelaIso();
-        boolean checkBackupIfNotTomorrow = getCurrentVenezuelaHour() >= 16;
-        JSONObject best = null;
-
-        // 1. Conexión directa oficial a https://www.bcv.org.ve/ (validada con CA Sectigo oficial en network_security_config.xml)
+    private static JSONObject fetchBcvHtmlDirect() {
         try {
             long cb = System.currentTimeMillis() / 5000L;
             URL url = new URL("https://www.bcv.org.ve/?_cb=" + cb);
             HttpsURLConnection conn = (HttpsURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(4500);
-            conn.setReadTimeout(5500);
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4500);
             conn.setUseCaches(false);
             conn.setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate");
             conn.setRequestProperty("Pragma", "no-cache");
@@ -540,103 +581,167 @@ public class BcvNativeHelper {
 
             if (conn.getResponseCode() == 200) {
                 String html = readStream(conn.getInputStream());
-                JSONObject parsed = parseBcvText(html);
-                if (isBetterCandidate(parsed, best)) {
-                    best = parsed;
-                }
-                // Si ya tenemos la tasa del próximo día hábil (> hoy) o aún no son las 4:00 PM VET, retornar al instante
-                if (best != null) {
-                    String iso = best.optString("isoDate", "");
-                    if ((!todayIso.isEmpty() && iso.compareTo(todayIso) > 0) || !checkBackupIfNotTomorrow) {
-                        return best;
-                    }
-                }
+                return parseBcvText(html);
             }
         } catch (Exception ignored) {}
+        return null;
+    }
 
-        // 2. DolarApi Históricos (USD y EUR con Fecha Valor oficial exacta)
+    private static JSONArray fetchJsonArrayUrl(String endpoint, int connectTimeout, int readTimeout) {
         try {
-            URL urlUsd = new URL("https://ve.dolarapi.com/v1/historicos/dolares/oficial");
-            HttpURLConnection connUsd = (HttpURLConnection) urlUsd.openConnection();
-            connUsd.setConnectTimeout(5000);
-            connUsd.setReadTimeout(6000);
-            connUsd.setUseCaches(false);
-            connUsd.setRequestProperty("Cache-Control", "no-cache");
-            connUsd.setRequestProperty("Accept", "application/json");
-            connUsd.setRequestProperty("User-Agent", "Mozilla/5.0");
+            URL url = new URL(endpoint);
+            HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+            conn.setConnectTimeout(connectTimeout);
+            conn.setReadTimeout(readTimeout);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "Mozilla/5.0");
+            if (conn.getResponseCode() == 200) {
+                String raw = readStream(conn.getInputStream());
+                return new JSONArray(raw);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
 
-            if (connUsd.getResponseCode() == 200) {
-                String rawUsd = readStream(connUsd.getInputStream());
-                JSONArray arrUsd = new JSONArray(rawUsd);
-                if (arrUsd.length() > 0) {
-                    JSONObject lastUsd = arrUsd.getJSONObject(arrUsd.length() - 1);
-                    double usd = lastUsd.optDouble("promedio", 0);
-                    String isoDate = lastUsd.optString("fecha", "").trim();
+    private static JSONObject fetchBcvFromHistoricsParallel(String todayIso) {
+        try {
+            final JSONArray[] usdArrRef = new JSONArray[1];
+            final JSONArray[] eurArrRef = new JSONArray[1];
 
-                    if (usd > 0 && !isoDate.isEmpty()) {
-                        double eur = 0;
-                        try {
-                            URL urlEur = new URL("https://ve.dolarapi.com/v1/historicos/euros/oficial");
-                            HttpURLConnection connEur = (HttpURLConnection) urlEur.openConnection();
-                            connEur.setConnectTimeout(4500);
-                            connEur.setReadTimeout(5000);
-                            connEur.setUseCaches(false);
-                            connEur.setRequestProperty("Cache-Control", "no-cache");
-                            connEur.setRequestProperty("Accept", "application/json");
-                            connEur.setRequestProperty("User-Agent", "Mozilla/5.0");
-                            if (connEur.getResponseCode() == 200) {
-                                String rawEur = readStream(connEur.getInputStream());
-                                JSONArray arrEur = new JSONArray(rawEur);
-                                if (arrEur.length() > 0) {
-                                    JSONObject matchedEur = null;
-                                    for (int i = arrEur.length() - 1; i >= 0; i--) {
-                                        JSONObject candidateEur = arrEur.optJSONObject(i);
-                                        if (candidateEur != null && isoDate.equals(candidateEur.optString("fecha", "").trim())) {
-                                            matchedEur = candidateEur;
-                                            break;
-                                        }
-                                    }
-                                    if (matchedEur == null) {
-                                        matchedEur = arrEur.getJSONObject(arrEur.length() - 1);
-                                    }
-                                    eur = matchedEur.optDouble("promedio", 0);
-                                    if (eur > 0 && eur < 100 && usd > 100) {
-                                        eur = eur * 1000.0;
-                                    }
-                                }
-                            }
-                        } catch (Exception ignored) {}
+            Thread tUsd = new Thread(() -> usdArrRef[0] = fetchJsonArrayUrl("https://ve.dolarapi.com/v1/historicos/dolares/oficial", 4500, 5000));
+            Thread tEur = new Thread(() -> eurArrRef[0] = fetchJsonArrayUrl("https://ve.dolarapi.com/v1/historicos/euros/oficial", 4500, 5000));
+            tUsd.start();
+            tEur.start();
+            try { tUsd.join(5500); } catch (InterruptedException ignored) {}
+            try { tEur.join(5500); } catch (InterruptedException ignored) {}
 
-                        JSONObject out = new JSONObject();
-                        out.put("status", "ok");
-                        out.put("usd", Math.round(usd * 100.0) / 100.0);
-                        if (eur > 0) out.put("eur", Math.round(eur * 100.0) / 100.0);
-                        out.put("isoDate", isoDate);
-                        out.put("shortDate", isoToShortDate(isoDate));
-                        out.put("fecha", isoToShortDate(isoDate));
+            JSONArray arrUsd = usdArrRef[0];
+            JSONArray arrEur = eurArrRef[0];
+            if (arrUsd == null || arrUsd.length() == 0) return null;
 
-                        if (isBetterCandidate(out, best)) {
-                            best = out;
-                        }
-                        if (best != null) {
-                            String iso = best.optString("isoDate", "");
-                            if ((!todayIso.isEmpty() && iso.compareTo(todayIso) > 0) || !checkBackupIfNotTomorrow) {
-                                return best;
-                            }
-                        }
+            double latestUsd = 0;
+            String latestIso = "";
+            double hoyUsd = 0;
+            String hoyIso = "";
+
+            for (int i = 0; i < arrUsd.length(); i++) {
+                JSONObject rec = arrUsd.optJSONObject(i);
+                if (rec == null) continue;
+                double val = rec.optDouble("promedio", 0);
+                String f = rec.optString("fecha", "").trim();
+                if (f.contains("T")) f = f.split("T")[0];
+                if (val <= 0 || f.isEmpty()) continue;
+
+                latestUsd = val;
+                latestIso = f;
+                if (todayIso == null || todayIso.isEmpty() || f.compareTo(todayIso) <= 0) {
+                    hoyUsd = val;
+                    hoyIso = f;
+                }
+            }
+
+            if (latestUsd <= 0 || latestIso.isEmpty()) return null;
+
+            double latestEur = 0;
+            double hoyEur = 0;
+            if (arrEur != null && arrEur.length() > 0) {
+                for (int i = 0; i < arrEur.length(); i++) {
+                    JSONObject rec = arrEur.optJSONObject(i);
+                    if (rec == null) continue;
+                    double val = rec.optDouble("promedio", 0);
+                    String f = rec.optString("fecha", "").trim();
+                    if (f.contains("T")) f = f.split("T")[0];
+                    if (val <= 0 || f.isEmpty()) continue;
+                    if (val < 100 && latestUsd > 100) val = val * 1000.0;
+
+                    if (f.equals(latestIso)) latestEur = val;
+                    if (todayIso == null || todayIso.isEmpty() || f.compareTo(todayIso) <= 0) {
+                        hoyEur = val;
+                    }
+                }
+                if (latestEur <= 0) {
+                    JSONObject lastE = arrEur.optJSONObject(arrEur.length() - 1);
+                    if (lastE != null) {
+                        double val = lastE.optDouble("promedio", 0);
+                        if (val > 0 && val < 100 && latestUsd > 100) val = val * 1000.0;
+                        latestEur = val;
                     }
                 }
             }
-        } catch (Exception ignored) {}
 
-        // 3. Respaldo en vivo vía lector r.jina.ai (con X-No-Cache para lectura fresca)
+            JSONObject out = new JSONObject();
+            out.put("status", "ok");
+            out.put("usd", Math.round(latestUsd * 100.0) / 100.0);
+            if (latestEur > 0) out.put("eur", Math.round(latestEur * 100.0) / 100.0);
+            out.put("isoDate", latestIso);
+            out.put("shortDate", isoToShortDate(latestIso));
+            out.put("fecha", isoToShortDate(latestIso));
+            if (hoyUsd > 0) {
+                out.put("hoyUsd", Math.round(hoyUsd * 100.0) / 100.0);
+                out.put("hoyIso", hoyIso);
+            }
+            if (hoyEur > 0) {
+                out.put("hoyEur", Math.round(hoyEur * 100.0) / 100.0);
+            }
+            return out;
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static JSONObject fetchBcvDirect() {
+        final String todayIso = getTodayVenezuelaIso();
+        final JSONObject[] htmlRef = new JSONObject[1];
+        final JSONObject[] histRef = new JSONObject[1];
+
+        // 1 y 2 EN PARALELO: bcv.org.ve directo + DolarApi Históricos (aporta tanto Fecha Valor futura como tasa vigente de Hoy)
+        Thread tHtml = new Thread(() -> htmlRef[0] = fetchBcvHtmlDirect());
+        Thread tHist = new Thread(() -> histRef[0] = fetchBcvFromHistoricsParallel(todayIso));
+        tHtml.start();
+        tHist.start();
+        try { tHtml.join(5000); } catch (InterruptedException ignored) {}
+        try { tHist.join(5500); } catch (InterruptedException ignored) {}
+
+        JSONObject best = null;
+        JSONObject htmlRes = htmlRef[0];
+        JSONObject histRes = histRef[0];
+
+        if (isBetterCandidate(htmlRes, best)) best = htmlRes;
+        if (isBetterCandidate(histRes, best)) {
+            best = histRes;
+        } else if (best != null && histRes != null && "ok".equals(histRes.optString("status"))) {
+            // Si empatan en isoDate y a htmlRes le faltara eur, completar desde histRes
+            if (best.optDouble("eur", 0) <= 0 && histRes.optDouble("eur", 0) > 0) {
+                try { best.put("eur", histRes.optDouble("eur", 0)); } catch (Exception ignored) {}
+            }
+        }
+
+        // Adjuntar siempre hoyUsd / hoyEur / hoyIso obtenidos del histórico para que instalaciones limpias hidraten Hoy y Mañana a la vez
+        if (best != null && histRes != null) {
+            try {
+                if (histRes.optDouble("hoyUsd", 0) > 0 && best.optDouble("hoyUsd", 0) <= 0) {
+                    best.put("hoyUsd", histRes.optDouble("hoyUsd"));
+                    best.put("hoyIso", histRes.optString("hoyIso", todayIso));
+                }
+                if (histRes.optDouble("hoyEur", 0) > 0 && best.optDouble("hoyEur", 0) <= 0) {
+                    best.put("hoyEur", histRes.optDouble("hoyEur"));
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (best != null) {
+            return best;
+        }
+
+        // 3. Respaldo en vivo vía lector r.jina.ai solo si ambas fuentes primarias fallaron
         try {
             long cb = System.currentTimeMillis() / 5000L;
             URL url = new URL("https://r.jina.ai/https://www.bcv.org.ve/?_cb=" + cb);
             HttpURLConnection conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(9500);
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(6000);
             conn.setUseCaches(false);
             conn.setRequestProperty("X-No-Cache", "true");
             conn.setRequestProperty("Cache-Control", "no-cache");
