@@ -7,7 +7,7 @@
  */
 
 import { RATES_CACHE_KEY_PREFIX } from './constants.js';
-import { getNextBusinessDayName, parseSpanishDateToIso, isoToShortDate } from './utils/formatters.js';
+import { getTodayIsoVet, getNextBusinessDayName, parseSpanishDateToIso, isoToShortDate } from './utils/formatters.js';
 
 const REQUEST_TIMEOUT_MS = 7000;
 
@@ -427,11 +427,7 @@ class ApiService {
   }
 
   getTodayIsoVet() {
-    try {
-      return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
-    } catch (e) {
-      return new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().split('T')[0];
-    }
+    return getTodayIsoVet();
   }
 
   _formatFechaValor(isoDate) {
@@ -465,7 +461,8 @@ class ApiService {
 
     const today = this.getTodayIsoVet();
     const pick = (series, defaultFuente = 'oficial') => {
-      if (!Array.isArray(series)) return { next: null, hoy: null };
+      if (!Array.isArray(series)) return { next: null, hoy: null, prevHoy: null };
+      let prevHoy = null;
       let hoy = null;
       let next = null;
       for (const rec of series) {
@@ -475,13 +472,16 @@ class ApiService {
         if (!isNaN(value) && value > 0) {
           const recDate = String(rec.fecha).split('T')[0];
           if (recDate <= today) {
+            if (hoy && hoy.date !== recDate) {
+              prevHoy = hoy;
+            }
             hoy = { value, date: recDate };
           } else {
             next = { value, date: recDate };
           }
         }
       }
-      return { next, hoy };
+      return { next, hoy, prevHoy };
     };
 
     const usdPick = pick(usdRes.data, 'oficial');
@@ -494,8 +494,10 @@ class ApiService {
       status: ok ? 'ok' : 'fail',
       nextUsd: usdPick.next,
       hoyUsd: usdPick.hoy,
+      prevHoyUsd: usdPick.prevHoy,
       nextEur: eurPick.next,
-      hoyEur: eurPick.hoy
+      hoyEur: eurPick.hoy,
+      prevHoyEur: eurPick.prevHoy
     };
   }
 
@@ -658,12 +660,18 @@ class ApiService {
         rates.bcv.value = h.hoyUsd.value;
         rates.bcv._iso = h.hoyUsd.date || todayIso;
         rates.bcv.effectiveDate = isoToShortDate(rates.bcv._iso);
+        if (h.prevHoyUsd && h.prevHoyUsd.value > 0) {
+          rates.bcv.change = parseFloat((((h.hoyUsd.value - h.prevHoyUsd.value) / h.prevHoyUsd.value) * 100).toFixed(2));
+        }
         fetched.dolarapiHistHoy = true;
       }
       if (h.hoyEur && rates.euro && h.hoyEur.value > 0) {
         rates.euro.value = h.hoyEur.value;
         rates.euro._iso = h.hoyEur.date || todayIso;
         rates.euro.effectiveDate = isoToShortDate(rates.euro._iso);
+        if (h.prevHoyEur && h.prevHoyEur.value > 0) {
+          rates.euro.change = parseFloat((((h.hoyEur.value - h.prevHoyEur.value) / h.prevHoyEur.value) * 100).toFixed(2));
+        }
         fetched.dolarapiHistEuroHoy = true;
       }
       if (h.nextUsd && String(h.nextUsd.date) > todayIso) {
@@ -887,7 +895,11 @@ class ApiService {
         rates.bcv.value = parseFloat(bcvData.hoyUsd.toFixed(2));
         rates.bcv._iso = bcvData.hoyIso || today;
         rates.bcv.effectiveDate = isoToShortDate(rates.bcv._iso);
-        if (rates.bcv.change === null || rates.bcv.change === undefined) rates.bcv.change = 0;
+        if (typeof bcvData.prevHoyUsd === 'number' && bcvData.prevHoyUsd > 0) {
+          rates.bcv.change = parseFloat((((rates.bcv.value - bcvData.prevHoyUsd) / bcvData.prevHoyUsd) * 100).toFixed(2));
+        } else if (rates.bcv.change === null || rates.bcv.change === undefined) {
+          rates.bcv.change = 0;
+        }
       }
     }
     if (rates.euro && typeof bcvData.hoyEur === 'number' && !isNaN(bcvData.hoyEur) && bcvData.hoyEur > 0) {
@@ -895,7 +907,11 @@ class ApiService {
         rates.euro.value = parseFloat(bcvData.hoyEur.toFixed(2));
         rates.euro._iso = bcvData.hoyIso || today;
         rates.euro.effectiveDate = isoToShortDate(rates.euro._iso);
-        if (rates.euro.change === null || rates.euro.change === undefined) rates.euro.change = 0;
+        if (typeof bcvData.prevHoyEur === 'number' && bcvData.prevHoyEur > 0) {
+          rates.euro.change = parseFloat((((rates.euro.value - bcvData.prevHoyEur) / bcvData.prevHoyEur) * 100).toFixed(2));
+        } else if (rates.euro.change === null || rates.euro.change === undefined) {
+          rates.euro.change = 0;
+        }
       }
     }
 

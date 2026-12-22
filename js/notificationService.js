@@ -2,7 +2,7 @@
  * Servicio de Notificaciones Automáticas de Tasa BCV en Tiempo Real (Nativo Android + Web/PWA)
  */
 
-import { formatCurrency, isoToShortDate } from './utils/formatters.js';
+import { formatCurrency, getTodayIsoVet, isoToShortDate } from './utils/formatters.js';
 import { mockEngine } from './mockData.js';
 
 const REMINDER_CHECK_INTERVAL_MS = 60 * 1000; // Verificación activa cada 60s
@@ -99,11 +99,7 @@ class NotificationService {
   }
 
   getTodayString() {
-    try {
-      return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
-    } catch (e) {
-      return new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().split('T')[0];
-    }
+    return getTodayIsoVet();
   }
 
   async hasPermission() {

@@ -7,7 +7,7 @@
  * Constantes globales de Dolarfy
  */
 
-const APP_VERSION = '1.0.26';
+const APP_VERSION = '1.0.27';
 
 // Clave de caché de tasas en localStorage. v4: soporte directo BCV en vivo + notificaciones exactas.
 const RATES_CACHE_VERSION = 'v4';
@@ -104,6 +104,14 @@ const isoToShortDate = (iso) => {
 };
 
 /**
+ * Obtiene la fecha actual de Venezuela (UTC-4 fijo todo el año) en formato ISO YYYY-MM-DD,
+ * inmune a la zona horaria del dispositivo y al cruce de medianoche UTC (8:00 PM VET).
+ */
+const getTodayIsoVet = (nowMs = Date.now()) => {
+  return new Date(nowMs - 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+};
+
+/**
  * Calcula dinámicamente el nombre del próximo día hábil bancario según la fecha actual en VET (UTC-4)
  * o la Fecha Valor publicada por el BCV.
  */
@@ -128,11 +136,8 @@ const getNextBusinessDayName = (rates) => {
     }
   }
 
-  const now = new Date();
-  const vetOffsetMs = -4 * 60 * 60 * 1000;
-  const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-  const vetDate = new Date(utcMs + vetOffsetMs);
-  const day = vetDate.getDay();
+  const vetDate = new Date(Date.now() - 4 * 60 * 60 * 1000);
+  const day = vetDate.getUTCDay();
 
   const daysMap = {
     0: 'Lunes',     // Domingo -> Lunes
@@ -1121,11 +1126,7 @@ class ApiService {
   }
 
   getTodayIsoVet() {
-    try {
-      return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
-    } catch (e) {
-      return new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().split('T')[0];
-    }
+    return getTodayIsoVet();
   }
 
   _formatFechaValor(isoDate) {
@@ -1159,7 +1160,8 @@ class ApiService {
 
     const today = this.getTodayIsoVet();
     const pick = (series, defaultFuente = 'oficial') => {
-      if (!Array.isArray(series)) return { next: null, hoy: null };
+      if (!Array.isArray(series)) return { next: null, hoy: null, prevHoy: null };
+      let prevHoy = null;
       let hoy = null;
       let next = null;
       for (const rec of series) {
@@ -1169,13 +1171,16 @@ class ApiService {
         if (!isNaN(value) && value > 0) {
           const recDate = String(rec.fecha).split('T')[0];
           if (recDate <= today) {
+            if (hoy && hoy.date !== recDate) {
+              prevHoy = hoy;
+            }
             hoy = { value, date: recDate };
           } else {
             next = { value, date: recDate };
           }
         }
       }
-      return { next, hoy };
+      return { next, hoy, prevHoy };
     };
 
     const usdPick = pick(usdRes.data, 'oficial');
@@ -1188,8 +1193,10 @@ class ApiService {
       status: ok ? 'ok' : 'fail',
       nextUsd: usdPick.next,
       hoyUsd: usdPick.hoy,
+      prevHoyUsd: usdPick.prevHoy,
       nextEur: eurPick.next,
-      hoyEur: eurPick.hoy
+      hoyEur: eurPick.hoy,
+      prevHoyEur: eurPick.prevHoy
     };
   }
 
@@ -1352,12 +1359,18 @@ class ApiService {
         rates.bcv.value = h.hoyUsd.value;
         rates.bcv._iso = h.hoyUsd.date || todayIso;
         rates.bcv.effectiveDate = isoToShortDate(rates.bcv._iso);
+        if (h.prevHoyUsd && h.prevHoyUsd.value > 0) {
+          rates.bcv.change = parseFloat((((h.hoyUsd.value - h.prevHoyUsd.value) / h.prevHoyUsd.value) * 100).toFixed(2));
+        }
         fetched.dolarapiHistHoy = true;
       }
       if (h.hoyEur && rates.euro && h.hoyEur.value > 0) {
         rates.euro.value = h.hoyEur.value;
         rates.euro._iso = h.hoyEur.date || todayIso;
         rates.euro.effectiveDate = isoToShortDate(rates.euro._iso);
+        if (h.prevHoyEur && h.prevHoyEur.value > 0) {
+          rates.euro.change = parseFloat((((h.hoyEur.value - h.prevHoyEur.value) / h.prevHoyEur.value) * 100).toFixed(2));
+        }
         fetched.dolarapiHistEuroHoy = true;
       }
       if (h.nextUsd && String(h.nextUsd.date) > todayIso) {
@@ -1581,7 +1594,11 @@ class ApiService {
         rates.bcv.value = parseFloat(bcvData.hoyUsd.toFixed(2));
         rates.bcv._iso = bcvData.hoyIso || today;
         rates.bcv.effectiveDate = isoToShortDate(rates.bcv._iso);
-        if (rates.bcv.change === null || rates.bcv.change === undefined) rates.bcv.change = 0;
+        if (typeof bcvData.prevHoyUsd === 'number' && bcvData.prevHoyUsd > 0) {
+          rates.bcv.change = parseFloat((((rates.bcv.value - bcvData.prevHoyUsd) / bcvData.prevHoyUsd) * 100).toFixed(2));
+        } else if (rates.bcv.change === null || rates.bcv.change === undefined) {
+          rates.bcv.change = 0;
+        }
       }
     }
     if (rates.euro && typeof bcvData.hoyEur === 'number' && !isNaN(bcvData.hoyEur) && bcvData.hoyEur > 0) {
@@ -1589,7 +1606,11 @@ class ApiService {
         rates.euro.value = parseFloat(bcvData.hoyEur.toFixed(2));
         rates.euro._iso = bcvData.hoyIso || today;
         rates.euro.effectiveDate = isoToShortDate(rates.euro._iso);
-        if (rates.euro.change === null || rates.euro.change === undefined) rates.euro.change = 0;
+        if (typeof bcvData.prevHoyEur === 'number' && bcvData.prevHoyEur > 0) {
+          rates.euro.change = parseFloat((((rates.euro.value - bcvData.prevHoyEur) / bcvData.prevHoyEur) * 100).toFixed(2));
+        } else if (rates.euro.change === null || rates.euro.change === undefined) {
+          rates.euro.change = 0;
+        }
       }
     }
 
@@ -1832,11 +1853,7 @@ class NotificationService {
   }
 
   getTodayString() {
-    try {
-      return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Caracas' }).format(new Date());
-    } catch (e) {
-      return new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString().split('T')[0];
-    }
+    return getTodayIsoVet();
   }
 
   async hasPermission() {
@@ -2185,6 +2202,7 @@ const notificationService = new NotificationService();
 
 
 
+
 const POLL_INTERVAL_MS = 15 * 1000; // Base de polling; cada fuente gestiona su propia cadencia/TTL
 
 class RatesEngine {
@@ -2285,11 +2303,8 @@ class RatesEngine {
           if (hasValidRates) {
             cachedTs = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
 
-            // Fecha de hoy en VET (UTC-4)
-            const now = new Date();
-            const vetOffsetMs = -4 * 60 * 60 * 1000;
-            const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-            const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+            // Fecha de hoy en VET (UTC-4) inmune al cruce de 8:00 PM VET / 00:00 UTC
+            const todayIso = getTodayIsoVet();
 
             Object.keys(data).forEach(k => {
               const item = data[k];
@@ -3079,11 +3094,8 @@ class DashboardView {
     if (!rates) rates = mockEngine.getRates();
     if (!rates || typeof rates !== 'object') return false;
 
-    // Solo considerar pronósticos cuya Fecha Valor corresponda realmente a un día futuro (VET)
-    const now = new Date();
-    const vetOffsetMs = -4 * 60 * 60 * 1000;
-    const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+    // Solo considerar pronósticos cuya Fecha Valor corresponda realmente a un día futuro en Venezuela (UTC-4)
+    const todayIso = getTodayIsoVet();
 
     return Object.values(rates).some(r =>
       r && r.nextDay && r.nextDay.published && typeof r.nextDay.value === 'number' && r.nextDay.value > 0 &&
@@ -3650,10 +3662,7 @@ class CalculatorView {
   hasNextDayRate(rates) {
     if (!rates) rates = this.currentCountry?.rates;
     if (!rates || typeof rates !== 'object') return false;
-    const now = new Date();
-    const vetOffsetMs = -4 * 60 * 60 * 1000;
-    const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+    const todayIso = getTodayIsoVet();
 
     return Object.values(rates).some(r =>
       r && r.nextDay && r.nextDay.published && typeof r.nextDay.value === 'number' && r.nextDay.value > 0 &&
@@ -4432,13 +4441,9 @@ class AnalyticsView {
   }
 
   _filterHistorical(series, days) {
-    const now = new Date();
-    const vetOffsetMs = -4 * 60 * 60 * 1000;
-    const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const todayVet = new Date(utcMs + vetOffsetMs);
-    const fromVet = new Date(todayVet);
-    fromVet.setUTCDate(todayVet.getUTCDate() - days);
-    const fromStr = fromVet.toISOString().split('T')[0];
+    const fromVet = new Date(Date.now() - 4 * 60 * 60 * 1000);
+    fromVet.setUTCDate(fromVet.getUTCDate() - days);
+    const fromStr = fromVet.toISOString().slice(0, 10);
     return series.filter(d => d.date >= fromStr);
   }
 

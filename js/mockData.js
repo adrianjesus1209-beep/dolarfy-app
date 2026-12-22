@@ -6,6 +6,7 @@
 import { COUNTRIES_DATA } from './countriesData.js';
 import { apiService } from './apiService.js';
 import { RATES_CACHE_KEY_PREFIX } from './constants.js';
+import { getTodayIsoVet } from './utils/formatters.js';
 
 const POLL_INTERVAL_MS = 15 * 1000; // Base de polling; cada fuente gestiona su propia cadencia/TTL
 
@@ -107,11 +108,8 @@ class RatesEngine {
           if (hasValidRates) {
             cachedTs = typeof parsed.timestamp === 'number' ? parsed.timestamp : 0;
 
-            // Fecha de hoy en VET (UTC-4)
-            const now = new Date();
-            const vetOffsetMs = -4 * 60 * 60 * 1000;
-            const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-            const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+            // Fecha de hoy en VET (UTC-4) inmune al cruce de 8:00 PM VET / 00:00 UTC
+            const todayIso = getTodayIsoVet();
 
             Object.keys(data).forEach(k => {
               const item = data[k];

@@ -1,5 +1,5 @@
 import { mockEngine } from '../mockData.js';
-import { formatCurrency, formatPercentage, formatTime, escapeHtml, getNextBusinessDayName, isPredictionRead, markPredictionRead } from '../utils/formatters.js';
+import { formatCurrency, formatPercentage, formatTime, escapeHtml, getTodayIsoVet, getNextBusinessDayName, isPredictionRead, markPredictionRead } from '../utils/formatters.js';
 import { showToast } from '../utils/toast.js';
 
 export class DashboardView {
@@ -17,11 +17,8 @@ export class DashboardView {
     if (!rates) rates = mockEngine.getRates();
     if (!rates || typeof rates !== 'object') return false;
 
-    // Solo considerar pronósticos cuya Fecha Valor corresponda realmente a un día futuro (VET)
-    const now = new Date();
-    const vetOffsetMs = -4 * 60 * 60 * 1000;
-    const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+    // Solo considerar pronósticos cuya Fecha Valor corresponda realmente a un día futuro en Venezuela (UTC-4)
+    const todayIso = getTodayIsoVet();
 
     return Object.values(rates).some(r =>
       r && r.nextDay && r.nextDay.published && typeof r.nextDay.value === 'number' && r.nextDay.value > 0 &&

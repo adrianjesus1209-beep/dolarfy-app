@@ -623,6 +623,7 @@ public class BcvNativeHelper {
 
             double latestUsd = 0;
             String latestIso = "";
+            double prevHoyUsd = 0;
             double hoyUsd = 0;
             String hoyIso = "";
 
@@ -637,6 +638,9 @@ public class BcvNativeHelper {
                 latestUsd = val;
                 latestIso = f;
                 if (todayIso == null || todayIso.isEmpty() || f.compareTo(todayIso) <= 0) {
+                    if (hoyUsd > 0 && !f.equals(hoyIso)) {
+                        prevHoyUsd = hoyUsd;
+                    }
                     hoyUsd = val;
                     hoyIso = f;
                 }
@@ -645,7 +649,9 @@ public class BcvNativeHelper {
             if (latestUsd <= 0 || latestIso.isEmpty()) return null;
 
             double latestEur = 0;
+            double prevHoyEur = 0;
             double hoyEur = 0;
+            String hoyEurIso = "";
             if (arrEur != null && arrEur.length() > 0) {
                 for (int i = 0; i < arrEur.length(); i++) {
                     JSONObject rec = arrEur.optJSONObject(i);
@@ -658,7 +664,11 @@ public class BcvNativeHelper {
 
                     if (f.equals(latestIso)) latestEur = val;
                     if (todayIso == null || todayIso.isEmpty() || f.compareTo(todayIso) <= 0) {
+                        if (hoyEur > 0 && !f.equals(hoyEurIso)) {
+                            prevHoyEur = hoyEur;
+                        }
                         hoyEur = val;
+                        hoyEurIso = f;
                     }
                 }
                 if (latestEur <= 0) {
@@ -681,9 +691,11 @@ public class BcvNativeHelper {
             if (hoyUsd > 0) {
                 out.put("hoyUsd", Math.round(hoyUsd * 100.0) / 100.0);
                 out.put("hoyIso", hoyIso);
+                if (prevHoyUsd > 0) out.put("prevHoyUsd", Math.round(prevHoyUsd * 100.0) / 100.0);
             }
             if (hoyEur > 0) {
                 out.put("hoyEur", Math.round(hoyEur * 100.0) / 100.0);
+                if (prevHoyEur > 0) out.put("prevHoyEur", Math.round(prevHoyEur * 100.0) / 100.0);
             }
             return out;
         } catch (Exception ignored) {}
@@ -724,8 +736,14 @@ public class BcvNativeHelper {
                     best.put("hoyUsd", histRes.optDouble("hoyUsd"));
                     best.put("hoyIso", histRes.optString("hoyIso", todayIso));
                 }
+                if (histRes.optDouble("prevHoyUsd", 0) > 0 && best.optDouble("prevHoyUsd", 0) <= 0) {
+                    best.put("prevHoyUsd", histRes.optDouble("prevHoyUsd"));
+                }
                 if (histRes.optDouble("hoyEur", 0) > 0 && best.optDouble("hoyEur", 0) <= 0) {
                     best.put("hoyEur", histRes.optDouble("hoyEur"));
+                }
+                if (histRes.optDouble("prevHoyEur", 0) > 0 && best.optDouble("prevHoyEur", 0) <= 0) {
+                    best.put("prevHoyEur", histRes.optDouble("prevHoyEur"));
                 }
             } catch (Exception ignored) {}
         }

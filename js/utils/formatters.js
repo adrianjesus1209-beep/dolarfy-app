@@ -87,6 +87,14 @@ export const isoToShortDate = (iso) => {
 };
 
 /**
+ * Obtiene la fecha actual de Venezuela (UTC-4 fijo todo el año) en formato ISO YYYY-MM-DD,
+ * inmune a la zona horaria del dispositivo y al cruce de medianoche UTC (8:00 PM VET).
+ */
+export const getTodayIsoVet = (nowMs = Date.now()) => {
+  return new Date(nowMs - 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+};
+
+/**
  * Calcula dinámicamente el nombre del próximo día hábil bancario según la fecha actual en VET (UTC-4)
  * o la Fecha Valor publicada por el BCV.
  */
@@ -111,11 +119,8 @@ export const getNextBusinessDayName = (rates) => {
     }
   }
 
-  const now = new Date();
-  const vetOffsetMs = -4 * 60 * 60 * 1000;
-  const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-  const vetDate = new Date(utcMs + vetOffsetMs);
-  const day = vetDate.getDay();
+  const vetDate = new Date(Date.now() - 4 * 60 * 60 * 1000);
+  const day = vetDate.getUTCDay();
 
   const daysMap = {
     0: 'Lunes',     // Domingo -> Lunes

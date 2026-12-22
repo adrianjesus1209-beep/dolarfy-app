@@ -88,13 +88,9 @@ export class AnalyticsView {
   }
 
   _filterHistorical(series, days) {
-    const now = new Date();
-    const vetOffsetMs = -4 * 60 * 60 * 1000;
-    const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const todayVet = new Date(utcMs + vetOffsetMs);
-    const fromVet = new Date(todayVet);
-    fromVet.setUTCDate(todayVet.getUTCDate() - days);
-    const fromStr = fromVet.toISOString().split('T')[0];
+    const fromVet = new Date(Date.now() - 4 * 60 * 60 * 1000);
+    fromVet.setUTCDate(fromVet.getUTCDate() - days);
+    const fromStr = fromVet.toISOString().slice(0, 10);
     return series.filter(d => d.date >= fromStr);
   }
 

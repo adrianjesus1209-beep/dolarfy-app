@@ -1,5 +1,5 @@
 import { mockEngine } from '../mockData.js';
-import { formatCurrency, getNextBusinessDayName, isPredictionRead, markPredictionRead } from '../utils/formatters.js';
+import { formatCurrency, getTodayIsoVet, getNextBusinessDayName, isPredictionRead, markPredictionRead } from '../utils/formatters.js';
 import { calcHistoryService } from '../calcHistoryService.js';
 import { evaluateMath } from '../utils/mathEval.js';
 
@@ -49,10 +49,7 @@ export class CalculatorView {
   hasNextDayRate(rates) {
     if (!rates) rates = this.currentCountry?.rates;
     if (!rates || typeof rates !== 'object') return false;
-    const now = new Date();
-    const vetOffsetMs = -4 * 60 * 60 * 1000;
-    const utcMs = now.getTime() + (now.getTimezoneOffset() * 60000);
-    const todayIso = new Date(utcMs + vetOffsetMs).toISOString().split('T')[0];
+    const todayIso = getTodayIsoVet();
 
     return Object.values(rates).some(r =>
       r && r.nextDay && r.nextDay.published && typeof r.nextDay.value === 'number' && r.nextDay.value > 0 &&
